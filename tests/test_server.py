@@ -11,6 +11,8 @@ from glyphboard.engine import Engine
 from glyphboard.server import MAX_SSE, Server
 from glyphboard.state import Schema, Store, load_layout
 
+from test_anim import BLUE, RED, animation
+
 EFFECTS = {"wave": {"color": False, "direction": True, "speed": True}}
 JSON = {"Content-Type": "application/json"}
 
@@ -93,7 +95,7 @@ class ServerTest(unittest.TestCase):
     def test_get(self):
         status, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)
-        self.assertEqual(set(body), {"state", "power", "hw", "effects"})
+        self.assertEqual(set(body), {"state", "power", "hw", "effects", "animations", "anim"})
         self.assertEqual(body["effects"], EFFECTS)
         self.assertEqual(self.request("GET", "/api/layout")[1], load_layout())
         self.assertEqual(self.request("GET", "/api/nope")[0], 404)
@@ -130,6 +132,41 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.request("POST", path + "/load")[0], 404)
         self.assertEqual(self.request("PUT", "/api/art/" + "x" * 61, art)[0], 400)
         self.assertEqual(self.request("PUT", "/api/art/%FF", art)[0], 400)
+
+    def test_animations(self):
+        body = animation([[RED, BLUE], [BLUE, RED]], fps=7, recipe={"t": "å"})
+        path = "/api/anim/r%C3%A4v%2Fa"
+        status, answer = self.request("PUT", path, body)
+        self.assertEqual(status, 200)
+        meta = answer["animations"]["räv/a"]
+        self.assertEqual((meta["frames"], meta["fps"]), (2, 7))
+        self.assertEqual(answer["state"]["mode"], "paint")
+        self.assertEqual(self.request("GET", path), (200, body))
+        status, answer = self.request("POST", path + "/play")
+        self.assertEqual((status, answer["state"]["animation"]), (200, {"name": "räv/a", "fps": 7}))
+        self.assertEqual(answer["anim"], {"playing": True, "paused": None, "fps": 7})
+        status, answer = self.request("DELETE", path)
+        self.assertEqual((status, answer["animations"], answer["state"]["mode"]), (200, {}, "paint"))
+        for method, where in (("GET", path), ("DELETE", path), ("POST", path + "/play"),
+                              ("GET", "/api/anim/"), ("GET", "/api/anim/a/b"),
+                              ("POST", path), ("PUT", path + "/x")):
+            with self.subTest(method=method, where=where):
+                self.assertEqual(self.request(method, where)[0], 404)
+        self.assertEqual(self.request("GET", "/api/anim/%FF")[0], 400)
+        self.assertEqual(self.request("PUT", "/api/anim/" + "x" * 61, body)[0], 400)
+        self.assertEqual(self.request("PUT", "/api/anim/x", {**body, "fps": 99})[0], 400)
+        self.assertEqual(self.request("PUT", "/api/anim/x", body, {})[0], 415)
+        self.assertEqual(self.request("PUT", "/api/anim/x", body,
+                                      {**JSON, "Origin": "http://evil.example"})[0], 403)
+
+    def test_animation_body_limit(self):
+        big = json.dumps(animation([[RED, BLUE]])).encode()
+        self.assertEqual(self.request("PUT", "/api/anim/x", big.ljust(1 << 20), raw=True)[0], 200)
+        self.assertEqual(
+            self.request("PUT", "/api/anim/x", big.ljust((1 << 20) + 1), raw=True)[0], 413)
+        self.assertEqual(self.request("PUT", "/api/art/x", b"{}".ljust(300000), raw=True)[0], 413)
+        self.assertEqual(self.request("PATCH", "/api/state", b'{"brightness":NaN}', raw=True)[0],
+                         400)
 
     def test_security(self):
         good = f"127.0.0.1:{self.port}"

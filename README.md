@@ -43,8 +43,24 @@ keep it separate.
 - "Override" turns the lights on anyway until that period ends. `power_sleep: false` disables
   the behaviour.
 - Lights go off before suspend and are restored after resume.
-- The daemon never polls. It waits for D-Bus signals and requests, animations run in the
+- The daemon never polls. It waits for D-Bus signals and requests, effects run in the
   keyboard's firmware, and the devices are closed about two seconds after the last change.
+  The exception is a custom animation while it is playing, see below.
+
+## Animations
+
+The page turns a picture, text or painted frames into an animation of up to 480 frames. The
+daemon stores it in `~/.config/glyphboard/animations/` (one file each, at most 50) and plays it.
+
+- Unlike firmware effects this costs power: the daemon wakes for every picture change, and a full
+  frame takes about 34 ms to send. Lower the speed or keep parts of the picture still to save some.
+- Speed is 1 to 25 frames per second, at most 8 on battery. If the keyboard can not keep up,
+  frames are skipped.
+- Playback pauses, with no wakeups at all, while the lights are off, the screen is locked, or
+  nobody has used the computer for five minutes (GNOME only). The last picture stays until the
+  firmware blanks it. Paintings are never paused.
+- An animation whose frames are all equal is sent once.
+- The lightbar is not animated.
 
 ## Calibration
 
@@ -63,6 +79,9 @@ takes precedence over `glyphboard/layout_se.json`.
 | `PUT /api/paint` | `{"colors":{},"glyphs":{}}` | replace the painting |
 | `PUT`, `DELETE /api/art/<name>` | painting / none | save, delete |
 | `POST /api/art/<name>/load` | | show saved art |
+| `GET /api/anim/<name>` | | the stored animation |
+| `PUT`, `DELETE /api/anim/<name>` | animation (max 1 MiB) / none | save, delete |
+| `POST /api/anim/<name>/play` | | play it; `PATCH` `animation.fps` changes the speed |
 | `POST /api/override` | `{"on":true}` | lights on despite power saving |
 | `POST /api/identify` | `{"led":"r,c"}` or `{"led":null}` | light one LED / stop |
 

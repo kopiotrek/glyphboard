@@ -81,3 +81,40 @@ Origin header exists, same-origin (403); body limit 256 KiB.
 ## engine.py (B)
 Single worker thread owning the devices; coalesces bursts (latest state wins; a drag may produce ~30 PATCH/s).
 Reopens devices on demand after errors (next change, resume, wake) - no retry loops.
+
+# Addendum: custom animations (mode "anim")
+
+The BROWSER compiles an animation (picture, text, or hand painted frames + motion) into finished frames;
+the server only stores and plays them. No image library on the server.
+
+## Energy rules (replace "No software animation")
+- Timed wakeups exist ONLY while an animation is actually playing. Zero again when paused, asleep or in other modes.
+- fps 1-25; on battery capped at 8. Frames are decoded to LED matrices once, at load, not per frame.
+  Identical consecutive frames cause no USB traffic. No SSE or JSON per frame: the UI previews on its own clock.
+- A one-frame animation is shown once, then no timer at all.
+- Playback pauses when the lights are off (sleep, suspend, brightness 0), and when the user has been idle for 5 minutes
+  or the screen is locked (signal driven: org.gnome.Mutter.IdleMonitor AddIdleWatch/AddUserActiveWatch and
+  org.gnome.ScreenSaver ActiveChanged on the SESSION bus; tolerate absence; no polling). On return: full redraw, continue.
+- The UI preview uses requestAnimationFrame/timeouts only while visible and playing.
+
+## Animation object
+{"version":1, "fps":12, "keys":["esc",...], "frames":["<base64>",...], "recipe":{...}}
+- `keys`: key ids giving the byte order (client sends all layout keys in layout order; validate ids, no duplicates).
+- each frame: base64 of len(keys)*3 bytes, R G B. 1-480 frames. Black = unlit.
+- `recipe`: opaque client JSON (max 200 KiB encoded) so the animation can be reopened for editing
+  (may hold a downscaled source picture as a data: URL). The server never interprets it.
+- Stored one file per animation in $XDG_CONFIG_HOME/glyphboard/animations/ (safe file names derived from, not equal to,
+  the user's name; atomic writes; max 50 animations). NOT in state.json, NOT in SSE.
+
+## State additions (old state.json files must load unchanged, with defaults)
+- "mode" also accepts "anim".
+- "animation": {"name": null|"<name>", "fps": 12}   patchable; fps here is the live speed; name must exist.
+## Snapshot additions (GET /api/state, SSE)
+- "animations": {"<name>":{"frames":n,"fps":n,"rev":n}}  (rev changes when the content changes)
+- "anim": {"playing":bool,"paused":null|"idle"|"locked"|"dark","fps":<effective fps>}
+## Endpoints
+- GET /api/anim/<name> -> object; PUT /api/anim/<name> (body limit 1 MiB for this endpoint only) saves;
+  POST /api/anim/<name>/play -> sets animation.name, animation.fps from the object, and mode=anim; DELETE removes
+  (if it is the current one: name=null, mode=paint). Same security rules. Names: same rules as art.
+## File ownership for this round
+- B: everything in glyphboard/*.py and tests/*, README.md, service/install files.   C: web/*.

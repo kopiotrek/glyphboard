@@ -4,8 +4,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
 
 Every input (HTTP, D-Bus) only swaps in new values under the lock and wakes the worker,
 which then compares what the devices should show with what they show. Bursts therefore
-coalesce by themselves. When nothing is pending the worker waits without a timeout; the
-only timed waits are one-shot deadlines after a change (save the state, close the fds).
+coalesce by themselves. When nothing is pending the worker waits without a timeout. Timed
+waits are one-shot deadlines after a change (save the state, close the fds) and, only while
+a custom animation is really playing, the moment its picture changes next.
 """
 
 from __future__ import annotations
@@ -17,17 +18,23 @@ import time
 from typing import Callable
 
 from . import power
-from .state import Schema, Store, parse_color, parse_led
+from .anim import MAX_ANIMATIONS, AnimStore, Clip, Player, effective_fps, validate
+from .state import NotFound, Schema, StateError, Store, parse_color, parse_led
 
 log = logging.getLogger(__name__)
 
 SAVE_DELAY = 2.0    # at most one state write per this many seconds while dragging
 CLOSE_DELAY = 2.0   # open hidraw fds keep the USB interface polling, so do not hold them
 IDENTIFY_BRIGHTNESS = 40
+MIN_REST = 0.005    # between animation frames, when the device is slower than the animation
 
 
 class Conflict(Exception):
     """The request makes sense but not right now (HTTP 409)."""
+
+
+class StorageError(Exception):
+    """An animation file could not be read or written (HTTP 500)."""
 
 
 class _Device:
@@ -71,8 +78,9 @@ class _Device:
             if self.status != "ok":
                 log.info("%s: working again", self.name)
             self.status = "ok"
+            if self._shown is None or self._shown[0] != target[0] or target[0] != "rows":
+                log.debug("%s: %s", self.name, target[0])
             self._shown = target
-            log.debug("%s: %s", self.name, target[0])
         return True
 
     def _send(self, target: tuple) -> None:
@@ -93,6 +101,8 @@ def _write_keyboard(device, target: tuple) -> None:
     kind = target[0]
     if kind == "off":
         device.off()
+    elif kind == "rows":
+        device.show_rows(target[1], target[2])
     elif kind == "show":
         device.show(target[1], target[2])
     else:
@@ -124,8 +134,20 @@ class Engine:
         self._keyboard = _Device("keyboard", keyboard_factory, _write_keyboard)
         self._lightbar = _Device("lightbar", lightbar_factory, _write_lightbar)
 
+        self._anim_store = AnimStore(schema, store.path.parent / "animations")
+        self._files = threading.Lock()          # one writer of animation files at a time
+
+        # Used by the worker thread only.
+        self._player: Player | None = None
+        self._clip_id: tuple | None = None      # what the player has loaded
+        self._play_at: float | None = None      # next picture change; None = not playing
+        self._play_brightness = 0
+        self._held = False                      # paused because the user is away
+
         self._cond = threading.Condition()      # guards everything below
-        self._state = store.load()
+        self._animations = self._anim_store.index()   # replaced, never modified
+        self._state = self._usable(store.load())
+        self._idle = self._locked = False
         self._on_battery = False
         self._profile = "unknown"
         self._override = False
@@ -146,6 +168,16 @@ class Engine:
         self._version = 0
         self._closed = False
         self._json_cache: tuple[int, bytes] | None = None
+
+    def _usable(self, state: dict) -> dict:
+        """Fall back to paint when the current animation is gone."""
+        animation = state["animation"]
+        if animation["name"] is not None and animation["name"] not in self._animations:
+            log.warning("animation %r is missing", animation["name"])
+            state = {**state, "animation": {**animation, "name": None}}
+        if state["mode"] == "anim" and state["animation"]["name"] is None:
+            state = {**state, "mode": "paint"}
+        return state
 
     # -- lifecycle --------------------------------------------------------------------------
 
@@ -171,6 +203,23 @@ class Engine:
                             power_sleep=self._state["power_sleep"],
                             override=self._override, suspended=self._suspended)
 
+    def _anim_status(self) -> dict:
+        state = self._state
+        paused = None
+        if state["mode"] == "anim":
+            if not state["brightness"] or self._decide().lights_off:
+                paused = "dark"
+            elif self._locked:
+                paused = "locked"
+            elif self._idle:
+                paused = "idle"
+        return {
+            "playing": (state["mode"] == "anim" and paused is None
+                        and self._identify is None and self._hw["keyboard"] == "ok"),
+            "paused": paused,
+            "fps": effective_fps(state["animation"]["fps"], self._on_battery),
+        }
+
     def snapshot(self) -> dict:
         with self._cond:
             return self._snapshot()
@@ -187,6 +236,8 @@ class Engine:
             },
             "hw": dict(self._hw),
             "effects": self.schema.effects,
+            "animations": self._animations,
+            "anim": self._anim_status(),
         }
 
     def snapshot_json(self) -> tuple[int, bytes]:
@@ -252,7 +303,19 @@ class Engine:
     def patch(self, body) -> dict:
         # Saving a calibration result must not end the calibration.
         calibrating = isinstance(body, dict) and set(body) <= {"led_overrides"}
-        return self._update(lambda s: self.schema.patch(s, body), keep_identify=calibrating)
+
+        def change(state: dict) -> dict:
+            new = self.schema.patch(state, body)
+            name = new["animation"]["name"]
+            if name is None and new["mode"] == "anim":
+                if "mode" in body:
+                    raise StateError("choose an animation first")
+                new["mode"] = "paint"
+            elif name is not None and name not in self._animations:
+                raise StateError("animation.name: there is no such animation")
+            return new
+
+        return self._update(change, keep_identify=calibrating)
 
     def paint(self, body) -> dict:
         return self._update(lambda s: self.schema.paint(s, body))
@@ -265,6 +328,74 @@ class Engine:
 
     def load_art(self, name: str) -> dict:
         return self._update(lambda s: self.schema.load_art(s, name))
+
+    # Animation files are read and written in the calling thread, outside the engine lock.
+
+    def save_animation(self, name: str, body) -> dict:
+        name = self.schema.art_name(name)
+        animation, _frames = validate(self.schema, body)
+        with self._files:
+            if name not in self._animations and len(self._animations) >= MAX_ANIMATIONS:
+                raise StateError(
+                    f"at most {MAX_ANIMATIONS} animations can be saved, delete one first")
+            try:
+                meta = self._anim_store.save(name, animation)
+            except OSError as exc:
+                raise StorageError(f"cannot save the animation: {exc.strerror}") from exc
+            with self._cond:
+                if self._animations.get(name) != meta:
+                    self._animations = dict(sorted({**self._animations, name: meta}.items()))
+                    self._changed()
+                    if self._state["animation"]["name"] == name:
+                        self._kick()
+                return self._snapshot()
+
+    def read_animation(self, name: str) -> bytes:
+        self._require_animation(name)
+        try:
+            return self._anim_store.read(name)
+        except OSError as exc:
+            raise StorageError(f"cannot read the animation: {exc.strerror}") from exc
+
+    def delete_animation(self, name: str) -> dict:
+        with self._files:
+            self._require_animation(name)
+            try:
+                self._anim_store.delete(name)
+            except OSError as exc:
+                raise StorageError(f"cannot delete the animation: {exc.strerror}") from exc
+            with self._cond:
+                self._animations = {k: v for k, v in self._animations.items() if k != name}
+                self._changed()
+                if self._state["animation"]["name"] == name:
+                    self._update(self._without_animation)
+                return self._snapshot()
+
+    def play_animation(self, name: str) -> dict:
+        def change(state: dict) -> dict:
+            fps = self._require_animation(name)["fps"]
+            return {**state, "mode": "anim", "animation": {"name": name, "fps": fps}}
+        return self._update(change)
+
+    def _require_animation(self, name: str) -> dict:
+        meta = self._animations.get(name)
+        if meta is None:
+            raise NotFound("there is no such animation")
+        return meta
+
+    @staticmethod
+    def _without_animation(state: dict) -> dict:
+        return {**state, "mode": "paint" if state["mode"] == "anim" else state["mode"],
+                "animation": {**state["animation"], "name": None}}
+
+    def set_presence(self, idle: bool, locked: bool) -> None:
+        """The user went away or came back. Only animations care."""
+        with self._cond:
+            before = self._anim_status()
+            self._idle, self._locked = idle, locked
+            if self._anim_status() != before:
+                self._changed()
+                self._kick()
 
     def set_override(self, on: bool) -> dict:
         with self._cond:
@@ -327,6 +458,12 @@ class Engine:
             return ("effect", effect["name"], effect["speed"], brightness,
                     parse_color(effect["color"]) if caps.get("color") else None,
                     effect["direction"] if caps.get("direction") else None), lightbar
+        if state["mode"] == "anim":
+            name = state["animation"]["name"]
+            status = self._anim_status()
+            return ("anim", name, self._animations[name]["rev"], status["fps"],
+                    status["paused"] is not None, brightness,
+                    state["led_overrides"]), lightbar
         matrix = {}
         overrides = state["led_overrides"]
         for key, color in state["colors"].items():
@@ -335,12 +472,68 @@ class Engine:
                 matrix[parse_led(led)] = rgb
         return ("show", matrix, brightness), lightbar
 
+    def _apply_keyboard(self, target: tuple) -> bool:
+        """Show a target, starting or stopping playback. Returns whether it wrote."""
+        now = time.monotonic()
+        if target[0] != "anim":
+            self._play_at = None
+            self._held = False
+            if self._player is not None:
+                self._player.hold(now)
+            return self._keyboard.show(target)
+        _kind, name, rev, fps, held, brightness, overrides = target
+        try:
+            self._load_clip(name, rev, overrides)
+        except (OSError, StateError) as exc:
+            log.warning("cannot play animation %r: %s", name, exc)
+            self._play_at = None
+            with self._cond:
+                animation = self._state["animation"]
+                if self._state["mode"] == "anim" and animation["name"] == name \
+                        and self._animations[name]["rev"] == rev:
+                    self._update(self._without_animation)
+            return False
+        if held:
+            self._player.hold(now)
+        else:
+            if self._held:
+                # The firmware blanks the keys by itself after a while without typing, so
+                # what was sent before can not be trusted: send everything again.
+                self._keyboard.close()
+                self._keyboard.invalidate()
+            self._player.run(now, fps)
+        self._held = held
+        self._play_brightness = brightness
+        return self._show_frame(now)
+
+    def _load_clip(self, name: str, rev: int, overrides: dict) -> None:
+        wanted = (name, rev, overrides)
+        if self._clip_id == wanted:
+            return
+        animation, frames = self._anim_store.load(name)
+        clip = Clip(animation["keys"], frames, self._key_leds, overrides)
+        if self._player is not None and self._clip_id[:2] == wanted[:2]:
+            self._player.replace(clip)
+        else:
+            self._player = Player(clip, animation["fps"])
+        self._clip_id = wanted
+
+    def _show_frame(self, now: float) -> bool:
+        frame = self._player.frame(now)
+        wrote = self._keyboard.show(("rows", frame.rows, self._play_brightness))
+        if frame.next_at is None or self._keyboard.status != "ok":
+            self._play_at = None   # a failed device waits for the next change, as always
+        else:
+            # A slow device misses deadlines; the player then skips to the frame that is due.
+            self._play_at = max(frame.next_at, time.monotonic() + MIN_REST)
+        return wrote
+
     def _run(self) -> None:
         close_at: float | None = None
         while True:
             with self._cond:
                 while not (self._dirty or self._stopping):
-                    deadlines = [t for t in (self._save_at, close_at) if t is not None]
+                    deadlines = [t for t in (self._save_at, close_at, self._play_at) if t is not None]
                     if not deadlines:
                         self._cond.wait()
                         continue
@@ -350,7 +543,8 @@ class Engine:
                     self._cond.wait(remaining)
                 stopping, dirty, force = self._stopping, self._dirty, self._force
                 self._dirty = self._force = False
-                targets = self._targets()
+                if dirty:
+                    keyboard, lightbar = self._targets()
                 dark = self._decide().lights_off
                 suspended = self._suspended
                 done, self._suspend_done = self._suspend_done, []
@@ -364,16 +558,23 @@ class Engine:
 
             devices = (self._keyboard, self._lightbar)
             if dirty:
-                for device, target in zip(devices, targets):
-                    if force:
+                if force:
+                    for device in devices:
                         device.close()
                         device.invalidate()
-                    if device.show(target):
-                        close_at = time.monotonic() + self._close_delay
+                wrote = self._apply_keyboard(keyboard)
+                wrote = self._lightbar.show(lightbar) or wrote
+                if wrote or (close_at is None and self._keyboard.handle is not None):
+                    close_at = time.monotonic() + self._close_delay
+                self._publish_hw()
+            elif self._play_at is not None and now >= self._play_at and not stopping:
+                self._show_frame(now)
                 self._publish_hw()
             if dark or stopping or (close_at is not None and time.monotonic() >= close_at):
                 for device in devices:
-                    device.close()
+                    # A playing animation keeps the keyboard open; a later change closes it.
+                    if device is self._lightbar or self._play_at is None or dark or stopping:
+                        device.close()
                 close_at = None
             if to_save is not None:
                 self._save(to_save)
@@ -387,8 +588,8 @@ class Engine:
 
     def _publish_hw(self) -> None:
         hw = {"keyboard": self._keyboard.status, "lightbar": self._lightbar.status}
-        with self._cond:
-            if hw != self._hw:
+        if hw != self._hw:   # only this thread writes it
+            with self._cond:
                 self._hw = hw
                 self._changed()
 

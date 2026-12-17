@@ -57,7 +57,7 @@ export class Store {
   rebuild() {
     if (!this.snap) return;
     const s = { ...this.snap.state };
-    for (const k of ['colors', 'glyphs', 'effect', 'lightbar', 'led_overrides']) s[k] = { ...s[k] };
+    for (const k of ['colors', 'glyphs', 'effect', 'lightbar', 'led_overrides', 'animation']) s[k] = { ...s[k] };
     for (const [path, o] of this.overlay) setPath(s, path, o.value);
     this.S = s;
     this.onChange();
@@ -111,10 +111,12 @@ export class Store {
   }
 
   async api(method, url, body) {
+    const text = body === undefined ? undefined : JSON.stringify(body);
     const r = await fetch(url, {
-      method, keepalive: true,
+      // keepalive lets the last stroke survive closing the page, but browsers refuse it above 64 KiB.
+      method, keepalive: method !== 'GET' && (text?.length || 0) < 20000,
       headers: { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: text,
     });
     let j = null;
     try { j = await r.json(); } catch { /* not JSON */ }

@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
-from .engine import Conflict, Engine
+from .engine import Conflict, Engine, StorageError
 from .state import NotFound, StateError
 
 log = logging.getLogger(__name__)
@@ -27,7 +27,8 @@ log = logging.getLogger(__name__)
 HOST = "127.0.0.1"
 DEFAULT_PORT = 7373
 MAX_BODY = 256 * 1024
-MAX_DRAIN = 1024 * 1024
+MAX_ANIM_BODY = 1024 * 1024
+MAX_DRAIN = 2 * 1024 * 1024
 MAX_SSE = 8
 MAX_CONNECTIONS = 64
 IDLE_TIMEOUT = 15.0        # idle keep-alive connections are closed once, after this long
@@ -49,7 +50,7 @@ TYPES = {
 
 SECURITY_HEADERS = (
     ("Content-Security-Policy",
-     "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+     "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
      "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
@@ -62,6 +63,10 @@ class HttpError(Exception):
     def __init__(self, status: int, message: str):
         super().__init__(message)
         self.status = status
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
 
 
 class _Listener:
@@ -187,6 +192,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, str(exc))
             except Conflict as exc:
                 self._error(409, str(exc))
+            except StorageError as exc:
+                self._error(500, str(exc))
         except (ConnectionError, TimeoutError):
             self.close_connection = True
         except Exception:  # noqa: BLE001
@@ -228,16 +235,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._body_left -= len(chunk)
 
-    def _read_json(self):
-        if self._body_left > MAX_BODY:
-            raise HttpError(413, f"body is larger than {MAX_BODY // 1024} KiB")
+    def _read_json(self, limit: int = MAX_BODY):
+        if self._body_left > limit:
+            raise HttpError(413, f"body is larger than {limit // 1024} KiB")
         wanted = self._body_left
         data = self.rfile.read(wanted)
         self._body_left -= len(data)
         if len(data) != wanted:
             raise ConnectionResetError("truncated body")
         try:
-            return json.loads(data)
+            return json.loads(data, parse_constant=_no_constant)
         except (ValueError, RecursionError):
             raise HttpError(400, "body is not valid JSON") from None
 
@@ -279,6 +286,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- GET --------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _split(path: str) -> list[str]:
+        # Split first, decode second: names may contain an encoded slash.
+        try:
+            return [unquote(part, errors="strict") for part in path.strip("/").split("/")]
+        except UnicodeDecodeError:
+            raise HttpError(400, "bad URL encoding") from None
+
     def _get(self) -> None:
         path = urlsplit(self.path).path
         if path == "/api/state":
@@ -287,6 +302,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json", self.server.layout)
         elif path == "/api/events":
             self._events()
+        elif path.startswith("/api/anim/"):
+            name = self._split(path)[2:]
+            if len(name) != 1:
+                raise HttpError(404, "no such endpoint")
+            self._send(200, "application/json", self.server.engine.read_animation(name[0]))
         elif path.startswith("/api/"):
             raise HttpError(404, "no such endpoint")
         else:
@@ -340,13 +360,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json" \
                 or "Content-Type" not in self.headers:
             raise HttpError(415, "Content-Type must be application/json")
-        raw = urlsplit(self.path).path
-        # Split first, decode second: art names may contain an encoded slash.
-        parts = raw.strip("/").split("/")
-        try:
-            parts = [unquote(part, errors="strict") for part in parts]
-        except UnicodeDecodeError:
-            raise HttpError(400, "bad URL encoding") from None
+        parts = self._split(urlsplit(self.path).path)
         engine = self.server.engine
         match self.command, parts:
             case "PATCH", ["api", "state"]:
@@ -370,5 +384,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(engine.delete_art(name))
             case "POST", ["api", "art", name, "load"]:
                 self._json(engine.load_art(name))
+            case "PUT", ["api", "anim", name]:
+                self._json(engine.save_animation(name, self._read_json(MAX_ANIM_BODY)))
+            case "DELETE", ["api", "anim", name]:
+                self._json(engine.delete_animation(name))
+            case "POST", ["api", "anim", name, "play"]:
+                self._json(engine.play_animation(name))
             case _:
                 raise HttpError(404, "no such endpoint")

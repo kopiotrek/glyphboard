@@ -44,8 +44,6 @@ p { margin: 0 0 8px; max-width: 84ch; }
 .well input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .well:focus-within { outline: 2px solid var(--bright); }
 .hex { width: 8ch; border-bottom: 1px solid var(--line); }
-.one { width: 3ch; text-align: center; border-bottom: 1px solid var(--line); }
-#glyphs button { padding: 1px 6px; }
 
 #stage { width: max-content; margin: 6px auto 0; }
 #board {
@@ -109,3 +107,26 @@ dl { display: grid; grid-template-columns: max-content 1fr; gap: 0 20px; margin:
 dt { color: var(--bright); } dd { margin: 0; color: var(--text); }
 .help { columns: 2 480px; column-gap: 40px; }
 .help dl { break-inside: avoid; margin-bottom: 10px; }
+
+/* animations */
+#board.pan { cursor: move; }
+#animbar .line { gap: 2px 20px; }
+.drop #board { outline: 2px dashed var(--bright); outline-offset: 6px; }
+.studio { display: flex; flex-direction: column; gap: 8px; }
+.studio .cols { gap: 8px 32px; }
+.part { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+#panel .push .field { width: 22ch; margin: 0 8px; }
+#animbar .dim { white-space: pre; }
+.part .slider > .dim { min-width: 11ch; }
+.place { display: block; border: 1px solid var(--line); cursor: move; touch-action: none; }
+.motions { display: grid; grid-template-columns: repeat(2, max-content); gap: 0 4px; }
+.motions button { text-align: left; }
+.strip { display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 6px; align-items: flex-start; }
+.strip button { padding: 3px 4px; border: 1px solid var(--line); flex: none; text-align: left; line-height: 1.3; }
+.strip button[aria-pressed="true"] { background: none; border-color: var(--bright); color: var(--bright); }
+.strip button.now { border-color: var(--warn); }
+.strip pre { margin: 0; font: 7px/1.1 var(--font); color: #4a4b45; }
+.card .pic[aria-pressed="true"] { background: none; border-color: var(--bright); }
+.card .acts { margin-left: -7px; }
+.card .name .field { width: 22ch; }
+.note { color: var(--warn); }

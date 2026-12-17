@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Pure logic: layout -> character grid, text <-> painting, art scaling, selections. No DOM.
-// A painting is {colors: {keyId: "#rrggbb"}, glyphs: {keyId: "#"}}; a key without a colour is unlit.
+// A painting is {colors: {keyId: "#rrggbb"}}; a key without a colour is unlit.
 
 export const LINES_PER_ROW = 3; // one border line + two lines inside the key
-export const DEFAULT_GLYPH = '▓';
 export const HEADER = 'glyphboard';
 
 const BOX = {
@@ -134,6 +133,13 @@ export const isHex = s => typeof s === 'string' && /^#[0-9a-f]{6}$/i.test(s);
 export const toRgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
 export const toHex = rgb => '#' + rgb.map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
 
+/** Fill character for a colour, by how bright it looks (CIE lightness): the picture stays readable without colour. */
+export function glyphFor(hex) {
+  const [r, g, b] = toRgb(hex).map(v => Math.pow(v / 255, 2.2));
+  const l = 116 * Math.cbrt(0.2126 * r + 0.7152 * g + 0.0722 * b) - 16;
+  return l < 25 ? '░' : l < 50 ? '▒' : l < 75 ? '▓' : '█';
+}
+
 /** Mix in approximately linear light: keeps the middle of a gradient from going muddy. */
 export function mix(a, b, t) {
   const p = toRgb(a), q = toRgb(b);
@@ -154,38 +160,22 @@ export function gradient(grid, from, to, a, b) {
 
 /* ---------- text <-> painting ---------- */
 
-const POOL = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#@*+%&$!?<>/|^;:~' +
+// Characters handed out to colours in text: easy to tell apart and to type first.
+const POOL = '#@*+=%ox&$abcdefghijklmnpqrstuvwyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?<>/|^;:~' +
   'àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ';
 
-/** Painting as a 95x7 text with a legend. Each (glyph, colour) pair gets its own symbol. */
+/** Painting as a 95x7 text with a legend: one character per colour. */
 export function toText(grid, painting) {
-  const pairs = new Map(); // "glyph colour" -> symbol
-  const list = [];
-  for (const k of grid.keys) {
-    const color = painting.colors[k.id];
-    if (!color) continue;
-    const glyph = painting.glyphs[k.id] || DEFAULT_GLYPH, id = glyph + color;
-    if (!pairs.has(id)) { pairs.set(id, null); list.push({ id, glyph, color }); }
-  }
-  const used = new Set();
-  for (const p of list) // first colour of a glyph keeps the glyph itself as its symbol
-    if (p.glyph !== ' ' && !used.has(p.glyph)) { used.add(p.glyph); pairs.set(p.id, p.glyph); }
-  const spare = Array.from(POOL).filter(c => !used.has(c));
-  for (const p of list) if (!pairs.get(p.id)) pairs.set(p.id, spare.shift());
-
+  const symbols = new Map(), spare = Array.from(POOL);
   const rows = Array.from({ length: grid.rows }, () => new Array(grid.cols).fill(' '));
   for (const k of grid.keys) {
     const color = painting.colors[k.id];
     if (!color) continue;
-    const s = pairs.get((painting.glyphs[k.id] || DEFAULT_GLYPH) + color);
-    eachCell(k, (c, r) => { rows[r][c] = s; });
+    if (!symbols.has(color)) symbols.set(color, spare.shift());
+    eachCell(k, (c, r) => { rows[r][c] = symbols.get(color); });
   }
-  const out = [`${HEADER} ${grid.cols}x${grid.rows}`, ...rows.map(r => r.join('')), 'legend'];
-  for (const p of list) {
-    const s = pairs.get(p.id);
-    out.push(`${s} = ${p.color}${s === p.glyph ? '' : ' as ' + p.glyph}`);
-  }
-  return out.join('\n') + '\n';
+  const legend = [...symbols].map(([color, s]) => `${s} = ${color}`);
+  return [`${HEADER} ${grid.cols}x${grid.rows}`, ...rows.map(r => r.join('')), 'legend', ...legend].join('\n') + '\n';
 }
 
 function eachCell(key, fn) { // the first column of a key is its border: left blank in text
@@ -194,7 +184,7 @@ function eachCell(key, fn) { // the first column of a key is its border: left bl
       for (let c = q.x + 1; c < q.x + q.w; c++) fn(c, r);
 }
 
-/** Split text into art lines and a legend {symbol: {color, glyph}}. */
+/** Split text into art lines and a legend {symbol: colour}. */
 export function splitText(text) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n').map(expandTabs);
   const exact = new RegExp(`^${HEADER}\\b`).test(lines[0] || '');
@@ -203,8 +193,8 @@ export function splitText(text) {
   const legend = {};
   if (cut >= 0)
     for (const l of lines.slice(cut + 1)) {
-      const m = /^\s*(\S)\s*=\s*(#[0-9a-f]{6})(?:\s+(?:as\s+)?(\S))?\s*$/iu.exec(l);
-      if (m) legend[m[1]] = { color: m[2].toLowerCase(), glyph: m[3] || m[1] };
+      const m = /^\s*(\S)\s*=\s*(#[0-9a-f]{6})(?:\s+(?:as\s+)?\S)?\s*$/iu.exec(l);
+      if (m) legend[m[1]] = m[2].toLowerCase(); // older files add "as <glyph>": ignored
     }
   return { exact, legend, art: lines.slice(exact ? 1 : 0, cut >= 0 ? cut : undefined) };
 }
@@ -283,16 +273,9 @@ export function scaleArt(grid, art, { stretch = false, cover = 0.3 } = {}) {
   return { symbols, width: W, height: H };
 }
 
-/** Give symbols their colour: from the legend, else the brush. okGlyph says whether a character can be drawn. */
-export function paintSymbols(symbols, legend, brush, okGlyph = () => true) {
-  const p = { colors: {}, glyphs: {} };
-  for (const [id, s] of Object.entries(symbols)) {
-    const e = legend[s] || { color: brush.color, glyph: s };
-    p.colors[id] = e.color;
-    p.glyphs[id] = okGlyph(e.glyph) ? e.glyph : brush.glyph;
-  }
-  return p;
-}
+/** Give symbols their colour: from the legend, else the brush colour. */
+export const paintSymbols = (symbols, legend, color) =>
+  ({ colors: Object.fromEntries(Object.entries(symbols).map(([id, s]) => [id, legend[s] || color])) });
 
 /* ---------- calibration ---------- */
 
@@ -316,12 +299,12 @@ export function overridesFrom(grid, overrides, answers) {
 
 export function starters(grid) {
   const make = fn => {
-    const p = { colors: {}, glyphs: {} };
+    const colors = {};
     for (const k of grid.keys) {
       const c = grid.centers.get(k.id), r = fn(k, c.x / grid.cols, (c.y - 0.5) / (grid.rows - 1), c);
-      if (r) [p.colors[k.id], p.glyphs[k.id]] = r;
+      if (r) colors[k.id] = r;
     }
-    return p;
+    return { colors };
   };
   const hue = h => toHex([0, 8, 4].map(n => {
     const k = (n + h * 12) % 12;
@@ -331,16 +314,16 @@ export function starters(grid) {
   const beat = scaleArt(grid, heart, { cover: 0.5 }).symbols;
   return {
     'svensk flagga': make((k, x, y, c) =>
-      k.rects.some(r => r.row <= 3 && 3 < r.row + r.h) || (c.x > 26 && c.x < 37) ? ['#ffc800', '█'] : ['#0038ff', '▒']),
-    sunset: make((k, x, y) => [y < 0.5 ? mix('#5a10c8', '#ff2850', y * 2) : mix('#ff2850', '#ffb400', y * 2 - 1), '░▒▓█'[Math.min(3, Math.floor(y * 4))]]),
-    prism: make((k, x) => [hue(x * 0.85), '▓']),
-    heart: make(k => (beat[k.id] ? ['#ff1430', '#'] : null)),
+      k.rects.some(r => r.row <= 3 && 3 < r.row + r.h) || (c.x > 26 && c.x < 37) ? '#ffc800' : '#0038ff'),
+    sunset: make((k, x, y) => (y < 0.5 ? mix('#5a10c8', '#ff2850', y * 2) : mix('#ff2850', '#ffb400', y * 2 - 1))),
+    prism: make((k, x) => hue(x * 0.85)),
+    heart: make(k => (beat[k.id] ? '#ff1430' : null)),
     fire: make((k, x, y) => {
       const t = y + 0.16 * Math.sin(x * 23) + 0.08 * Math.sin(x * 61);
-      return t < 0.22 ? null : [mix('#c80000', '#ffd000', Math.min(1, Math.max(0, t - 0.2))), '.:+*#@'[Math.min(5, Math.max(0, Math.floor(t * 6)))]];
+      return t < 0.22 ? null : mix('#c80000', '#ffd000', Math.min(1, Math.max(0, t - 0.2)));
     }),
-    wasd: make(k => ['w', 'a', 's', 'd', 'up', 'left', 'down', 'right'].includes(k.id) ? ['#00ff66', '#']
-      : ['q', 'e', 'r', 'f', 'space', 'lshift', 'esc', 'tab'].includes(k.id) ? ['#0078ff', '+'] : ['#140a3c', '.']),
+    wasd: make(k => ['w', 'a', 's', 'd', 'up', 'left', 'down', 'right'].includes(k.id) ? '#00ff66'
+      : ['q', 'e', 'r', 'f', 'space', 'lshift', 'esc', 'tab'].includes(k.id) ? '#0078ff' : '#140a3c'),
   };
 }
 
@@ -352,7 +335,7 @@ export function thumbnail(grid, p, cols = 48) {
     for (let i = 0; i < cols; i++) {
       const id = grid.owner(Math.floor((i + 0.5) * grid.cols / cols), r);
       const color = id ? p.colors[id] || '' : '';
-      const text = !id ? ' ' : color ? p.glyphs[id] || DEFAULT_GLYPH : '·';
+      const text = !id ? ' ' : color ? glyphFor(color) : '·';
       const last = runs[runs.length - 1];
       if (last && last.color === color) last.text += text; else runs.push({ text, color });
     }

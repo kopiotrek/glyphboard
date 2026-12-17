@@ -18,7 +18,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-MODES = ("paint", "effect", "off")
+MODES = ("paint", "effect", "anim", "off")
 DIRECTIONS = ("left", "right", "up", "down")
 MAX_ARTS = 200
 MAX_NAME = 60
@@ -93,6 +93,24 @@ def _glyph(value, what: str) -> str:
     return value
 
 
+def atomic_write(path: Path, data: bytes) -> None:
+    """Replace `path` so that a crash leaves either the old or the new file. Raises OSError."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 class Schema:
     """Validation rules for one layout and one set of firmware effects."""
 
@@ -116,6 +134,7 @@ class Schema:
             "lightbar": {"on": True, "color": "#3808ff", "brightness": 40},
             "led_overrides": {},
             "power_sleep": True,
+            "animation": {"name": None, "fps": 12},
             "art": {},
         }
 
@@ -178,6 +197,13 @@ class Schema:
             "brightness": lambda v, w: _int(v, 0, MAX_LIGHTBAR_BRIGHTNESS, w),
         })
 
+    def _merge_animation(self, old: dict, patch) -> dict:
+        # Whether the name exists is for the engine to check.
+        return self._merge_group(old, patch, "animation", {
+            "name": lambda v, w: None if v is None else self.art_name(v),
+            "fps": lambda v, w: _int(v, 1, 25, w),
+        })
+
     def _merge_field(self, state: dict, field: str, value):
         """Validated new value of one patchable top-level field."""
         old = state[field]
@@ -197,6 +223,8 @@ class Schema:
             return self._merge_effect(old, value)
         if field == "lightbar":
             return self._merge_lightbar(old, value)
+        if field == "animation":
+            return self._merge_animation(old, value)
         raise StateError(f"unknown field {_short(field)}")
 
     def painting(self, body, what: str = "painting") -> dict:
@@ -212,9 +240,9 @@ class Schema:
 
     def art_name(self, name) -> str:
         if not isinstance(name, str) or not name.strip() or not name.isprintable():
-            raise StateError("art name must be printable text")
+            raise StateError("name must be printable text")
         if len(name) > MAX_NAME:
-            raise StateError(f"art name must be at most {MAX_NAME} characters")
+            raise StateError(f"name must be at most {MAX_NAME} characters")
         return name
 
     # -- updates --------------------------------------------------------------------
@@ -312,20 +340,6 @@ class Store:
             log.error("cannot move %s aside: %s", self.path, exc)
 
     def save(self, state: dict) -> None:
-        """Atomic replace; raises OSError."""
-        directory = self.path.parent
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        """Raises OSError."""
         data = json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode()
-        fd, tmp = tempfile.mkstemp(prefix=".state-", dir=directory)
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp, self.path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        atomic_write(self.path, data)

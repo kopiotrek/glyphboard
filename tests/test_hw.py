@@ -205,6 +205,34 @@ class KeyboardTest(Sandbox):
         self.kbd.show({(2, 3): (9, 9, 8)}, 10)
         self.assertEqual([data[:3].hex() for _k, data in self.take()], ["080233", "160002", "000000"])
 
+    def test_rows_send_only_differences(self):
+        packer = hw.RowPacker({(0, 0): 0, (0, 1): 0, (5, 20): 1}, 2)
+        one, two = packer.pack(bytes((1, 2, 3, 4, 5, 6))), packer.pack(bytes((1, 2, 3, 0, 0, 0)))
+        self.kbd.show_rows(one, 30)
+        first = self.take()
+        self.kbd.show({(0, 0): (1, 2, 3), (0, 1): (1, 2, 3), (5, 20): (4, 5, 6)}, 30)
+        self.assertEqual(self.take(), first[:1])            # same rows; show() repeats the mode
+        self.assertEqual(len(first), 13)
+        self.kbd.show_rows(one, 30)
+        self.assertEqual(self.take(), [])
+        self.kbd.show_rows(two, 30)
+        self.assertEqual(self.take(), [("F", bytes([0x16, 0, 5, 0, 0, 0, 0, 0])), ("O", bytes(65))])
+        self.kbd.show_rows(two, 9)
+        self.assertEqual(self.take(), [("F", bytes.fromhex("0802330009000000"))])
+        self.kbd.off()
+        self.take()
+        self.kbd.show_rows(two, 9)
+        self.assertEqual(len(self.take()), 13)
+        self.kbd.show_rows(two, 0)
+        self.assertEqual(self.take()[0][1][:2], bytes((8, 1)))
+
+    def test_packer_rejects(self):
+        for leds in ({(6, 0): 0}, {(0, 21): 0}, {(0, 0): 1}):
+            with self.assertRaises(ValueError):
+                hw.RowPacker(leds, 1)
+        with self.assertRaises(ValueError):
+            hw.RowPacker({}, 1).pack(b"1234")
+
     def test_cache_dropped_after_off_and_effect(self):
         for change in (
             self.kbd.off,
@@ -336,6 +364,12 @@ class FakeTest(unittest.TestCase):
             for name, method in inspect.getmembers(real, inspect.isfunction):
                 if not name.startswith("_"):
                     self.assertEqual(inspect.signature(method), inspect.signature(getattr(fake, name)))
+
+    def test_calls_are_bounded(self):
+        kbd = hw.FakeKeyboard()
+        for _ in range(3 * kbd.MAX_CALLS):
+            kbd.show_rows((), 1)
+        self.assertLessEqual(len(kbd.calls), kbd.MAX_CALLS)
 
     def test_records(self):
         kbd, bar = hw.FakeKeyboard(), hw.FakeLightbar()

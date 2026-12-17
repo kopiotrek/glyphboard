@@ -50,11 +50,18 @@ INTERFACES = """<node>
   <method name='Inhibit'><arg type='s' direction='in'/><arg type='s' direction='in'/>
     <arg type='s' direction='in'/><arg type='s' direction='in'/>
     <arg type='h' direction='out'/></method></interface>
+<interface name='org.gnome.Mutter.IdleMonitor'>
+  <method name='GetIdletime'><arg type='t' direction='out'/></method>
+  <method name='AddIdleWatch'><arg type='t' direction='in'/>
+    <arg type='u' direction='out'/></method>
+  <method name='AddUserActiveWatch'><arg type='u' direction='out'/></method></interface>
+<interface name='org.gnome.ScreenSaver'>
+  <method name='GetActive'><arg type='b' direction='out'/></method></interface>
 </node>"""
 
 
 class FakeSystem:
-    """UPower, power-profiles-daemon and logind on a private bus."""
+    """UPower, power-profiles-daemon, logind and GNOME's session services on a private bus."""
 
     def __init__(self, address):
         from gi.repository import Gio, GLib
@@ -62,6 +69,7 @@ class FakeSystem:
         self.address = address
         self.values = {"OnBattery": GLib.Variant("b", False),
                        "ActiveProfile": GLib.Variant("s", "balanced")}
+        self.idle_time, self.locked, self.watches = 0, False, []
         self.inhibitors = []    # read ends; EOF means released
         self.context = GLib.MainContext.new()
         self.loop = GLib.MainLoop.new(self.context, False)
@@ -106,7 +114,15 @@ class FakeSystem:
         bus, _path = self.buses.pop(name)
         bus.close_sync(None)
 
-    def _method(self, _bus, _sender, _path, _iface, _method, params, invocation):
+    def _method(self, _bus, _sender, _path, _iface, method, params, invocation):
+        if method != "Inhibit":
+            if method.startswith("Add"):
+                self.watches.append((method, *params.unpack()))
+            kind, value = {"GetIdletime": ("(t)", self.idle_time),
+                           "GetActive": ("(b)", self.locked)}.get(
+                               method, ("(u)", len(self.watches)))
+            invocation.return_value(self.GLib.Variant(kind, (value,)))
+            return
         assert params.unpack()[0::3] == ("sleep", "delay")
         read, write = os.pipe()
         fds = self.Gio.UnixFDList.new()
@@ -120,6 +136,10 @@ class FakeSystem:
         bus, path = self.buses[name]
         bus.emit_signal(None, path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
                         self.GLib.Variant("(sa{sv}as)", (name, {prop: value}, [])))
+
+    def emit(self, name, signal, kind, value):
+        bus, path = self.buses[name]
+        bus.emit_signal(None, path, name, signal, self.GLib.Variant(kind, (value,)))
 
     def prepare_for_sleep(self, suspending):
         bus, path = self.buses[power.LOGIN]
@@ -135,7 +155,7 @@ class FakeSystem:
 
 
 @unittest.skipUnless(shutil.which("dbus-daemon"), "needs dbus-daemon")
-class MonitorTest(unittest.TestCase):
+class BusCase(unittest.TestCase):
     def setUp(self):
         daemon = subprocess.Popen(
             ["dbus-daemon", "--session", "--nofork", "--print-address"],
@@ -146,6 +166,17 @@ class MonitorTest(unittest.TestCase):
         self.address = daemon.stdout.readline().strip()
         self.system = FakeSystem(self.address)
         self.addCleanup(self.system.close)
+
+    def wait(self, check):
+        deadline = time.monotonic() + 3
+        while not check():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+
+class MonitorTest(BusCase):
+    def setUp(self):
+        super().setUp()
         self.power, self.suspend = [], []
 
     def monitor(self, grace=100):
@@ -160,12 +191,6 @@ class MonitorTest(unittest.TestCase):
         for name in profile_names:
             self.system.own(name, dict(power.PROFILE_SERVICES)[name])
         self.system.own(power.LOGIN, power.LOGIN_PATH, power.LOGIN_MANAGER)
-
-    def wait(self, check):
-        deadline = time.monotonic() + 3
-        while not check():
-            self.assertLess(time.monotonic(), deadline, (self.power, self.suspend))
-            time.sleep(0.01)
 
     def set(self, name, value):
         GLib = self.system.GLib

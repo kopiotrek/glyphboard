@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import * as G from './grid.js';
 import { Store } from './store.js';
+import { createStudio } from './studio.js';
 
 const $ = id => document.getElementById(id);
 
@@ -12,7 +13,8 @@ function h(tag, props = {}, ...kids) {
     if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
     else if (k === 'class') e.className = v;
     else if (k === 'color') e.style.color = v;
-    else if (k.startsWith('aria') || k === 'role' || k === 'for' || k === 'list') e.setAttribute(k, v);
+    else if (k.startsWith('aria')) e.setAttribute('aria-' + k.slice(4).toLowerCase(), v);
+    else if (k === 'role') e.setAttribute(k, v);
     else e[k] = v;
   }
   if (tag === 'button') e.type = 'button';
@@ -46,50 +48,42 @@ function pickFont() {
   }
   return first;
 }
-/** One printable character, one cell wide in our font. */
-function okGlyph(c) {
-  if (typeof c !== 'string' || c.length !== 1 || !/^[^\s\p{C}\p{M}\p{Z}]$/u.test(c)) return false;
-  ctx.font = font.font;
-  return Math.abs(ctx.measureText(c).width - font.w) < 0.02;
-}
-
 /* ---------- local settings ---------- */
 
 const PALETTE = [['#ff0000', 'red'], ['#ff6a00', 'orange'], ['#ffd000', 'yellow'], ['#00ff30', 'green'], ['#00ffc8', 'teal'],
   ['#00a0ff', 'sky'], ['#1430ff', 'blue'], ['#9000ff', 'violet'], ['#ff00a0', 'pink'], ['#ffffff', 'white']];
-const GLYPHS = Array.from('░▒▓█#@*+~=:.%ox/');
-const ui = Object.assign({ color: '#00a0ff', color2: '#ff00a0', glyph: '▓', tool: 'brush', recent: [] }, readPrefs());
+const ui = Object.assign({ color: '#00a0ff', color2: '#ff00a0', tool: 'brush', recent: [] }, readPrefs());
 
 function readPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem('glyphboard') || '{}'), o = {};
     if (G.isHex(p.color)) o.color = p.color;
     if (G.isHex(p.color2)) o.color2 = p.color2;
-    if (okGlyph(p.glyph)) o.glyph = p.glyph;
     if (Array.isArray(p.recent)) o.recent = p.recent.filter(G.isHex).slice(0, 6);
     return o;
   } catch { return {}; }
 }
 function savePrefs() {
-  const { color, color2, glyph, recent } = ui;
-  try { localStorage.setItem('glyphboard', JSON.stringify({ color, color2, glyph, recent })); } catch { /* private mode */ }
+  const { color, color2, recent } = ui;
+  try { localStorage.setItem('glyphboard', JSON.stringify({ color, color2, recent })); } catch { /* private mode */ }
 }
 
 /* ---------- state ---------- */
 
 let grid = null;
-let panel = null; // null | text | art | check | cal | help
+let panel = null; // null | text | art | anim | check | cal | help
 let preview = null; // painting shown but not applied (text panel)
 let ghost = null; // painting shown while a gradient is being dragged
 let hover = null; // {id, col, row}
 let focusId = null;
-const keyEls = new Map(); // id -> {el, runs, sig, name}
+const keyEls = new Map(); // id -> {el, runs, name, sig: colour, glyph, rgb, film}
 const history = { undo: [], redo: [], step: null };
 const check = { seen: new Set(), down: new Set(), last: '', esc: 0 };
 let cal = null; // {leds, i, answers}
 
-const store = new Store({ onChange: render, onNet: renderNet, onError: say });
-const painting = () => ({ colors: store.S.colors, glyphs: store.S.glyphs });
+const store = new Store({ onChange: () => { studio.onState(); render(); }, onNet: renderNet, onError: say });
+/** What the tools work on: the keyboard, or the frame being edited in the animation panel. */
+const painting = () => studio.frame() || { colors: store.S.colors };
 const snapshotPower = () => store.snap?.power || {};
 
 const status = h('div', { id: 'status', class: 'push', role: 'status' });
@@ -97,24 +91,21 @@ function say(text) { setText(status, text); status.title = text; }
 
 /* ---------- painting ---------- */
 
-/** next: [[id, color|null, glyph|null], ...]. Records undo and sends only what differs. */
+/** next: [[id, color|null], ...]. Records undo and sends only what differs. */
 function applyKeys(next, { record = true } = {}) {
-  const { colors, glyphs } = store.S, changes = [];
-  for (const [id, color, glyph] of next) {
-    const c0 = colors[id] || null, g0 = glyphs[id] || null, c1 = color || null, g1 = color ? glyph || null : null;
-    if (c0 === c1 && g0 === g1) continue;
-    if (c0 !== c1) changes.push(['colors.' + id, c1]);
-    if (g0 !== g1) changes.push(['glyphs.' + id, g1]);
-    if (record) {
+  const { colors } = painting(), differ = next.filter(([id, c]) => (colors[id] || null) !== (c || null));
+  if (studio.frame()) return studio.paint(differ);
+  if (record)
+    for (const [id, c] of differ) {
       history.step ||= new Map();
-      const old = history.step.get(id);
-      history.step.set(id, { from: old ? old.from : [c0, g0], to: [c1, g1] });
+      history.step.set(id, { from: history.step.has(id) ? history.step.get(id).from : colors[id] || null, to: c || null });
     }
-  }
+  const changes = differ.map(([id, c]) => ['colors.' + id, c || null]);
   if (store.S.mode !== 'paint') changes.push(['mode', 'paint']);
   if (changes.length) store.set(changes);
 }
 function commitStep() {
+  if (studio.frame()) { studio.commit(); return renderTools(); }
   const s = history.step;
   history.step = null;
   if (!s || !s.size) return;
@@ -124,12 +115,14 @@ function commitStep() {
   renderTools();
 }
 function timeTravel(from, to, side) {
+  if (studio.frame()) { studio.travel(side === 'from'); return renderTools(); }
+  if (studio.editing()) return say('Undo works on paintings and painted frames.');
   if (preview) return say('A text preview is showing: apply or revert it first.');
   commitStep();
   const s = from.pop();
   if (!s) return say(side === 'from' ? 'Nothing to undo.' : 'Nothing to redo.');
   to.push(s);
-  applyKeys([...s].map(([id, v]) => [id, ...v[side]]), { record: false });
+  applyKeys([...s].map(([id, v]) => [id, v[side]]), { record: false });
   renderTools();
 }
 const undo = () => timeTravel(history.undo, history.redo, 'from');
@@ -137,13 +130,13 @@ const redo = () => timeTravel(history.redo, history.undo, 'to');
 
 /** Replace the whole board as one undoable step. */
 function applyPainting(p) {
-  applyKeys(grid.keys.map(k => [k.id, p.colors[k.id], p.colors[k.id] ? p.glyphs[k.id] || G.DEFAULT_GLYPH : null]));
+  applyKeys(grid.keys.map(k => [k.id, p.colors[k.id] || null]));
   commitStep();
 }
 
 function scope(tool, at) {
   switch (tool) {
-    case 'fill': return G.floodKeys(grid, store.S.colors, at.id);
+    case 'fill': return G.floodKeys(grid, painting().colors, at.id);
     case 'all': return grid.keys.map(k => k.id);
     case 'row': return G.rowKeys(grid, at.row);
     case 'column': return G.columnKeys(grid, at.col);
@@ -151,13 +144,9 @@ function scope(tool, at) {
   }
 }
 const paintAt = (at, erase) =>
-  applyKeys(scope(ui.tool, at).map(id => (erase || ui.tool === 'eraser' ? [id, null, null] : [id, ui.color, ui.glyph])));
+  applyKeys(scope(ui.tool, at).map(id => [id, erase || ui.tool === 'eraser' ? null : ui.color]));
 
-function gradientPainting(from, to) {
-  const p = { colors: G.gradient(grid, from, to, ui.color, ui.color2), glyphs: {} };
-  for (const id in p.colors) p.glyphs[id] = ui.glyph;
-  return p;
-}
+const gradientPainting = (from, to) => ({ colors: G.gradient(grid, from, to, ui.color, ui.color2) });
 
 function setColor(c, remember = true) {
   ui.color = c.toLowerCase();
@@ -167,16 +156,9 @@ function setColor(c, remember = true) {
   renderTools();
   refreshPreview();
 }
-function setGlyph(g) {
-  if (!okGlyph(g)) return say(`"${g}" is not one character cell wide in this font; pick another.`);
-  ui.glyph = g;
-  savePrefs();
-  renderTools();
-}
 function pick(id) {
-  const c = store.S.colors[id];
+  const c = painting().colors[id];
   if (!c) return say('That key is unlit: no colour to pick.');
-  ui.glyph = store.S.glyphs[id] || ui.glyph;
   setColor(c);
 }
 
@@ -186,7 +168,7 @@ let cw = 13, lh = 26;
 
 function fit() {
   const wide = (document.documentElement.clientWidth - 32) / grid.width;
-  const others = ['top', 'net', 'hw', 'paintbar', 'fxbar', 'lightbarctl', 'tabs', 'panel'].reduce((s, id) => s + $(id).offsetHeight, 0);
+  const others = ['top', 'net', 'hw', 'paintbar', 'fxbar', 'animbar', 'lightbarctl', 'tabs', 'panel'].reduce((s, id) => s + $(id).offsetHeight, 0);
   const tall = (innerHeight - others - 44) / (grid.height + 1) / font.lh * font.adv;
   cw = Math.floor(Math.max(Math.min(wide, tall), Math.min(wide, panel ? 8 : 10)) * 2) / 2;
   const fs = cw / font.adv;
@@ -229,7 +211,7 @@ function buildBoard() {
     });
     const side = k.code.startsWith('Numpad') ? 'numpad ' : /Left$/.test(k.code) && !k.code.startsWith('Arrow') ? 'left ' : /Right$/.test(k.code) && !k.code.startsWith('Arrow') ? 'right ' : '';
     const word = k.code.startsWith('Arrow') ? k.code.slice(5).toLowerCase() + ' arrow' : k.id === 'backspace' ? 'Backspace' : side.trim() && k.code.startsWith('Bracket') ? k.label : side + k.label;
-    keyEls.set(k.id, { el, runs, sig: '', name: word });
+    keyEls.set(k.id, { el, runs, sig: null, name: word });
     $('keys').append(el);
   }
   setFocusKey(grid.byId.has('a') ? 'a' : grid.keys[0].id);
@@ -271,6 +253,7 @@ function onDown(e) {
   if (panel === 'check') return;
   if (cal) { if (at.id && e.button === 0) answer(at.id); return; }
   if (preview) return say('A text preview is showing: apply or revert it first.');
+  if (studio.editing() && !studio.frame()) { if (e.button === 0) studio.grab(e); return; }
   if (e.altKey || e.button === 1) { e.preventDefault(); if (at.id) pick(at.id); return; }
   if (e.button !== 0 && e.button !== 2) return;
   $('board').setPointerCapture(e.pointerId);
@@ -303,7 +286,7 @@ function onMove(e) {
   const ids = new Set();
   for (const at of hits.values()) for (const id of scope(ui.tool, at)) ids.add(id);
   const erase = drag.erase || ui.tool === 'eraser';
-  if (ids.size) applyKeys([...ids].map(id => (erase ? [id, null, null] : [id, ui.color, ui.glyph])));
+  if (ids.size) applyKeys([...ids].map(id => [id, erase ? null : ui.color]));
   setHover(hit(...now));
 }
 function onUp(e) {
@@ -325,7 +308,8 @@ function setHover(at) {
   renderNote();
 }
 function renderHover() {
-  const ids = new Set(hover && store.S && !cal && panel !== 'check' && ui.tool !== 'gradient' ? scope(ui.tool, hover) : hover ? [hover.id] : []);
+  const idle = studio.editing() && !studio.frame();
+  const ids = new Set(idle ? [] : hover && store.S && !cal && panel !== 'check' && ui.tool !== 'gradient' ? scope(ui.tool, hover) : hover ? [hover.id] : []);
   for (const [id, k] of keyEls) k.el.classList.toggle('hot', ids.has(id));
 }
 
@@ -339,10 +323,11 @@ function onBoardKey(e) {
   } else if (e.key === 'Enter' || e.key === ' ') {
     if (cal) { if (e.key === ' ') answer(id); else return; } // Enter confirms the expected key, handled globally
     else if (preview) say('A text preview is showing: apply or revert it first.');
+    else if (studio.editing() && !studio.frame()) return;
     else if (ui.tool === 'gradient') applyPainting(gradientPainting({ x: 2, y: 3 }, { x: grid.cols - 2, y: 3 }));
     else { paintAt(atKey(id), false); commitStep(); }
-  } else if ((e.key === 'Delete' || e.key === 'Backspace') && !cal && !preview) {
-    applyKeys([[id, null, null]]);
+  } else if ((e.key === 'Delete' || e.key === 'Backspace') && !cal && !preview && (!studio.editing() || studio.frame())) {
+    applyKeys([[id, null]]);
     commitStep();
   } else return;
   e.preventDefault();
@@ -357,21 +342,13 @@ function shown(hex) {
   return m >= 90 ? hex : m === 0 ? '#4a4a4a' : G.toHex(c.map(v => v * 90 / m));
 }
 
-function render() {
-  if (!grid || !store.S) return;
-  const p = preview || ghost || painting();
-  for (const k of grid.keys) {
-    const e = keyEls.get(k.id), color = p.colors[k.id] || '', glyph = color ? p.glyphs[k.id] || G.DEFAULT_GLYPH : ' ';
-    const sig = color + glyph;
-    if (e.sig === sig) continue;
-    e.sig = sig;
+function drawKey(k, e, color) {
+  const glyph = color ? G.glyphFor(color) : ' ', fg = color ? shown(color) : '';
+  e.sig = color;
+  if (e.glyph !== glyph) {
+    e.glyph = glyph;
     e.el.classList.toggle('lit', !!color);
-    e.el.setAttribute('aria-label', `${e.name}, ${color ? `${glyph} ${color}` : 'unlit'}`);
-    const fg = color ? shown(color) : '';
     G.keyRuns(grid, k, glyph).forEach((r, i) => {
-      const run = e.runs[i];
-      run.style.color = fg;
-      run.style.backgroundColor = color ? fg + '30' : '';
       const parts = [];
       let at = 0;
       for (let j = 1; j <= r.text.length; j++)
@@ -380,16 +357,49 @@ function render() {
           parts.push(r.marks[at] ? h(r.marks[at] === 1 ? 'b' : 'i', {}, t) : t);
           at = j;
         }
-      run.replaceChildren(...parts);
+      e.runs[i].replaceChildren(...parts);
     });
   }
-  $('board').classList.toggle('rest', !cal && !preview && (store.S.mode !== 'paint' || !!snapshotPower().sleeping || !!snapshotPower().suspended));
+  for (const run of e.runs) { run.style.color = fg; run.style.backgroundColor = color ? fg + '30' : ''; }
+}
+
+/** One animation frame: bytes r g b per key. Differences too small to see are skipped. */
+function drawFilm(bytes) {
+  grid.keys.forEach((k, i) => {
+    const e = keyEls.get(k.id), c = bytes.subarray(i * 3, i * 3 + 3), o = e.rgb, lit = c[0] || c[1] || c[2];
+    if (!e.film) { e.film = true; e.el.setAttribute('aria-label', e.name); }
+    else if (lit && o && e.sig && Math.abs(o[0] - c[0]) < 4 && Math.abs(o[1] - c[1]) < 4 && Math.abs(o[2] - c[2]) < 4) return;
+    const color = lit ? G.toHex([...c]) : '';
+    e.rgb = c;
+    if (e.sig !== color) drawKey(k, e, color);
+  });
+}
+
+function render() {
+  if (!grid || !store.S) return;
+  const film = preview || ghost ? null : studio.film();
+  if (film) drawFilm(film);
+  else {
+    const p = preview || ghost || painting();
+    for (const k of grid.keys) {
+      const e = keyEls.get(k.id), color = p.colors[k.id] || '';
+      if (e.sig === color && !e.film) continue;
+      e.film = false;
+      drawKey(k, e, color);
+      e.el.setAttribute('aria-label', `${e.name}, ${color || 'unlit'}`);
+    }
+  }
+  const { mode } = store.S, dark = !!snapshotPower().sleeping || !!snapshotPower().suspended;
+  const resting = dark || mode === 'off' || mode === 'effect' || (mode === 'anim' && !store.snap.anim?.playing);
+  $('board').classList.toggle('rest', !cal && !preview && !studio.showing() && resting);
+  $('board').classList.toggle('pan', studio.editing() === 'picture');
   renderTop();
   renderLightbar();
   renderNote();
   if (panel === 'text') syncText();
   if (panel === 'art') renderArt();
   if (panel === 'cal') renderCalReset();
+  if (panel === 'anim') studio.renderPanel();
 }
 
 function renderNote() {
@@ -407,15 +417,21 @@ function renderNote() {
   } else if (preview) {
     a = [bright('preview'), ' - not on the keyboard yet'];
     b = ['Apply or revert it in the panel below.'];
+  } else if (studio.showing()) {
+    [a, b] = studio.note(bright);
   } else if (pw.sleeping || pw.suspended) {
     a = [bright('  z'), '  Z  ', bright('z'), '   lights are asleep'];
     b = [pw.suspended ? '    Z      the computer is suspended' : '    Z      what you paint is kept for later'];
+  } else if (m === 'anim') {
+    const n = store.S.animation?.name;
+    a = n ? [bright(n), store.snap.anim?.playing ? ' is playing' : ' is paused'] : [bright('no animation chosen')];
+    b = [studio.pauseReason() || 'Painting switches back to paint mode.'];
   } else if (m !== 'paint') {
     a = m === 'off' ? [bright('keys off')] : [bright(store.S.effect.name), ' runs in the keyboard itself'];
     b = ['Painting switches back to paint mode.'];
   } else if (hover) {
-    const { colors, glyphs, led_overrides } = store.S, k = grid.byId.get(hover.id);
-    const s = h('b', {}, (glyphs[k.id] || G.DEFAULT_GLYPH).repeat(2));
+    const { colors, led_overrides } = store.S, k = grid.byId.get(hover.id);
+    const s = h('b', {}, colors[k.id] ? G.glyphFor(colors[k.id]).repeat(2) : '');
     if (colors[k.id]) s.style.color = shown(colors[k.id]);
     a = [bright(keyEls.get(k.id).name), colors[k.id] ? h('span', {}, '  ', s, ` ${colors[k.id]}`) : '  unlit'];
     b = [`led ${(led_overrides[k.id] || k.leds).join('  ') || 'none'}`];
@@ -428,13 +444,14 @@ function renderNote() {
 
 /* ---------- controls ---------- */
 
-function slider(label, min, max, width, onInput) {
+function slider(label, min, max, width, onInput, text = String) {
   const input = h('input', { type: 'range', min, max, step: 1, ariaLabel: label, oninput: () => { draw(+input.value); onInput(+input.value); } });
   const bar = h('span', { ariaHidden: 'true' }), num = h('span', { class: 'num', ariaHidden: 'true' });
   const draw = v => {
     const n = Math.round((v - min) / (max - min) * width);
     setText(bar, '█'.repeat(n) + '░'.repeat(width - n));
-    setText(num, String(v));
+    setText(num, text(v));
+    input.setAttribute('aria-valuetext', text(v));
   };
   const el = h('span', { class: 'slider' }, h('span', { class: 'dim' }, label), h('span', { class: 'track' }, bar, input), num);
   return { el, set(v) { if (+input.value !== v) input.value = v; draw(v); } };
@@ -455,9 +472,10 @@ const TOOLS = [['brush', 'b', 'Paint key by key. Right button clears, Alt-click 
   ['row', 'r', 'Whole row of keys'], ['column', 'c', 'Vertical line through the pointer'],
   ['gradient', 'g', 'Drag a line: first colour at its start, second colour at its end']];
 const widgets = {};
+const MODES = ['paint', 'effect', 'anim', 'off'];
 
 function buildControls() {
-  widgets.modes = ['paint', 'effect', 'off'].map(m => h('button', { onclick: () => setMode(m) }, m));
+  widgets.modes = MODES.map(m => h('button', { onclick: () => setMode(m) }, m === 'anim' ? 'animation' : m));
   $('modes').append(...widgets.modes);
   widgets.bright = slider('brightness', 0, 50, 20, v => store.set([['brightness', v]]));
   $('brightness').append(widgets.bright.el);
@@ -479,11 +497,6 @@ function buildControls() {
   widgets.second = h('span', { class: 'group' }, h('span', { class: 'dim' }, ' to '), widgets.well2.el, h('button', { title: 'Swap the two colours (X)', onclick: swap }, 'swap'));
   $('colors').append(...widgets.palette, widgets.recent, widgets.well.el, widgets.hex, widgets.second);
 
-  widgets.glyphs = GLYPHS.map(g => h('button', { ariaLabel: `Glyph ${g}`, onclick: () => setGlyph(g) }, g));
-  widgets.one = h('input', { class: 'one', maxLength: 1, ariaLabel: 'Any other glyph', title: 'Any other character', spellcheck: false,
-    oninput: () => { if (widgets.one.value) setGlyph(widgets.one.value); } });
-  $('glyphs').append(...widgets.glyphs, widgets.one);
-
   widgets.speed = slider('speed', 1, 10, 10, v => store.set([['effect.speed', v]]));
   widgets.fxcolor = colorWell('Effect colour', c => store.set([['effect.color', c]]));
   widgets.fxcolorbox = h('span', { class: 'group' }, h('span', { class: 'dim' }, 'colour '), widgets.fxcolor.el,
@@ -498,7 +511,7 @@ function buildControls() {
   $('lightbarctl').append(widgets.barOn.el, widgets.barBright.el, widgets.barColor);
   $('lightbar').addEventListener('click', () => store.set([['lightbar.color', ui.color], ['lightbar.on', true]]));
 
-  widgets.tabs = Object.entries({ text: 'text', art: 'saved', check: 'key check', cal: 'calibrate', help: 'help' }).map(([id, label]) => {
+  widgets.tabs = Object.entries({ text: 'text', art: 'saved', anim: 'animate', check: 'key check', cal: 'calibrate', help: 'help' }).map(([id, label]) => {
     const b = h('button', { ariaExpanded: 'false', onclick: () => openPanel(panel === id ? null : id) }, label);
     b.dataset.id = id;
     return b;
@@ -516,17 +529,21 @@ function buildControls() {
 function colorWell(label, onInput, onChange) {
   const input = h('input', { type: 'color', ariaLabel: label, title: label, oninput: () => onInput(input.value), onchange: () => onChange?.(input.value) });
   const face = h('span', {}, '████');
-  return { el: h('span', { class: 'well' }, face, input), set(c, glyph = '█') { if (input.value !== c) input.value = c; face.style.color = shown(c); setText(face, glyph.repeat(4)); } };
+  return { el: h('span', { class: 'well' }, face, input), set(c) { if (input.value !== c) input.value = c; face.style.color = shown(c); setText(face, G.glyphFor(c).repeat(4)); } };
 }
 function swap() { [ui.color, ui.color2] = [ui.color2, ui.color]; savePrefs(); renderTools(); }
 function setTool(t) { ui.tool = t; renderTools(); renderHover(); }
-function setMode(m) { if (store.S && store.S.mode !== m) store.set([['mode', m]]); }
+function setMode(m) {
+  if (!store.S) return;
+  if (m === 'anim' && !store.S.animation?.name) { if (panel !== 'anim') openPanel('anim'); return say('Choose an animation to play.'); }
+  if (store.S.mode !== m) store.set([['mode', m]]);
+}
 
 let recentSig = '';
 function renderTools() {
   widgets.tools.forEach((b, i) => pressed(b, ui.tool === TOOLS[i][0]));
-  widgets.undo.disabled = !history.undo.length;
-  widgets.redo.disabled = !history.redo.length;
+  widgets.undo.disabled = studio.frame() ? !studio.can(true) : !history.undo.length;
+  widgets.redo.disabled = studio.frame() ? !studio.can(false) : !history.redo.length;
   widgets.palette.forEach((b, i) => pressed(b, PALETTE[i][0] === ui.color));
   if (recentSig !== ui.recent.join()) {
     recentSig = ui.recent.join();
@@ -537,21 +554,22 @@ function renderTools() {
     }));
   }
   for (const b of widgets.recent.children) pressed(b, b.dataset.c === ui.color);
-  widgets.well.set(ui.color, ui.glyph);
-  widgets.well2.set(ui.color2, ui.glyph);
+  widgets.well.set(ui.color);
+  widgets.well2.set(ui.color2);
   widgets.second.hidden = ui.tool !== 'gradient';
   if (document.activeElement !== widgets.hex || G.isHex(widgets.hex.value)) widgets.hex.value = ui.color;
-  widgets.glyphs.forEach((b, i) => pressed(b, GLYPHS[i] === ui.glyph));
-  widgets.one.value = GLYPHS.includes(ui.glyph) ? '' : ui.glyph;
 }
 
 let layoutSig = '';
 function renderTop() {
   const { mode, brightness, effect, power_sleep } = store.S, pw = snapshotPower();
-  ['paint', 'effect', 'off'].forEach((m, i) => pressed(widgets.modes[i], m === mode));
+  MODES.forEach((m, i) => pressed(widgets.modes[i], m === mode));
   widgets.bright.set(brightness);
-  $('paintbar').hidden = mode === 'effect';
-  $('fxbar').hidden = mode !== 'effect';
+  const edit = studio.editing();
+  $('paintbar').hidden = edit ? !studio.frame() : mode === 'effect' || mode === 'anim';
+  $('fxbar').hidden = !!edit || mode !== 'effect';
+  $('animbar').hidden = !!edit || mode !== 'anim';
+  studio.renderBar();
 
   const effects = store.snap.effects || {}, names = Object.keys(effects);
   if ($('effects').childElementCount !== names.length)
@@ -575,7 +593,7 @@ function renderTop() {
   setText($('hw'), bad.join('\n'));
   $('hw').hidden = !bad.length;
 
-  const sig = [mode === 'effect', bad.length, store.offline].join();
+  const sig = [$('paintbar').hidden, $('fxbar').hidden, $('animbar').hidden, bad.length, store.offline].join();
   if (sig !== layoutSig) { layoutSig = sig; fit(); }
 }
 
@@ -607,6 +625,7 @@ function renderNet(offline, closed) {
 
 function openPanel(id) {
   if (panel === 'cal' && cal) endCal(false);
+  if (panel === 'anim' && id !== 'anim') studio.close();
   if (panel === 'check') { check.seen.clear(); check.down.clear(); markCheck(); }
   preview = null;
   say('');
@@ -618,6 +637,7 @@ function openPanel(id) {
   render(); // fills the panel, so that fit() sees its real height
   fit();
   renderHover();
+  renderTools();
   if (id === 'check') document.activeElement?.blur();
 }
 
@@ -677,7 +697,7 @@ function refreshPreview() {
       setText(text.info, r.width ? `Preview: ${r.width}x${r.height} characters scaled to ${Object.keys(symbols).length} keys.` : 'Nothing but blanks: this clears the board.');
     }
     text.scaling.hidden = t.exact;
-    preview = G.paintSymbols(symbols, t.legend, ui, okGlyph);
+    preview = G.paintSymbols(symbols, t.legend, ui.color);
   }
   render();
 }
@@ -745,8 +765,8 @@ function saveText() {
 /* saved artworks */
 const art = { list: null, sig: '' };
 
-function picture(p) {
-  return h('pre', { ariaHidden: 'true' }, G.thumbnail(grid, p).flatMap((runs, i) =>
+function picture(p, width) {
+  return h('pre', { ariaHidden: 'true' }, G.thumbnail(grid, p, width).flatMap((runs, i) =>
     [i ? '\n' : null, ...runs.map(r => (r.color ? h('span', { color: shown(r.color) }, r.text) : r.text))]));
 }
 function card(name, p, saved) {
@@ -759,18 +779,23 @@ function card(name, p, saved) {
     h('button', { class: 'pic', ariaLabel: `Load ${name}`, onclick: load }, picture(p)),
     h('div', { class: 'name' }, h('span', { title: name }, name), saved && del));
 }
+function saveName(s) {
+  const n = s.trim();
+  if (!n) say('Give it a name first.');
+  else if (n === '.' || n === '..' || n.includes('/')) say('A name cannot contain "/" or be only dots.');
+  else return n;
+  return '';
+}
 function artPanel() {
   const name = h('input', { class: 'field', maxLength: 60, placeholder: 'name', ariaLabel: 'Name for this painting' });
   const save = async e => {
     e.preventDefault();
-    const n = name.value.trim();
-    if (!n) return say('Give it a name first.');
-    if (n === '.' || n === '..' || n.includes('/')) return say('A name cannot contain "/" or be only dots.');
+    const n = saveName(name.value);
+    if (!n) return;
     if (store.S.art?.[n] && save.sure !== n) { save.sure = n; return say(`"${n}" exists. Save again to replace it.`); }
     save.sure = '';
-    const { colors } = painting(), glyphs = {};
-    for (const id in colors) glyphs[id] = store.S.glyphs[id] || G.DEFAULT_GLYPH;
-    try { await store.call('PUT', '/api/art/' + encodeURIComponent(n), { colors, glyphs }); name.value = ''; say(`Saved ${n}.`); } catch (err) { say(err.message); }
+    const { colors } = painting();
+    try { await store.call('PUT', '/api/art/' + encodeURIComponent(n), { colors, glyphs: {} }); name.value = ''; say(`Saved ${n}.`); } catch (err) { say(err.message); }
   };
   art.list = h('div', { class: 'art' });
   art.sig = null;
@@ -904,16 +929,17 @@ function helpPanel() {
   const list = (title, rows) => h('div', {}, h('h2', {}, title), h('dl', {}, rows.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])));
   return [h('div', { class: 'help' },
     list('Painting', [['drag', 'paint'], ['right button', 'clear'], ['Alt-click, or I', 'pick up the colour under the pointer'],
-      ['1 to 9, 0', 'palette colour'], ['[ and ]', 'previous and next glyph'], ['X', 'swap the two gradient colours'],
+      ['1 to 9, 0', 'palette colour'], ['X', 'swap the two gradient colours'],
       ['Ctrl+Z', 'undo'], ['Ctrl+Shift+Z', 'redo']]),
     list('Tools', TOOLS.map(([t, k, d]) => [`${k.toUpperCase()}  ${t}`, d])),
     list('Without a mouse', [['Tab', 'to the keyboard'], ['arrows', 'move between keys'], ['Enter', 'use the tool'], ['Delete', 'clear the key']]),
-    list('Good to know', [['glyphs', 'are for this picture only: the lights know colour, not characters'],
+    list('Good to know', [['░▒▓█', 'show how bright a colour is; the lights get the colour itself'],
+      ['pictures', 'drop one anywhere on this page, or paste it, to make an animation'],
       ['sleep', 'in the power saver profile on battery the lights turn off; your edits wait'],
       ['effects', 'run inside the keyboard and cost no processor time']]))];
 }
 
-const PANELS = { text: textPanel, art: artPanel, check: checkPanel, cal: calPanel, help: helpPanel };
+const PANELS = { text: textPanel, art: artPanel, anim: () => studio.panel(), check: checkPanel, cal: calPanel, help: helpPanel };
 
 /* ---------- shortcuts ---------- */
 
@@ -933,6 +959,7 @@ function onKey(e) {
     return;
   }
   if (e.altKey || e.metaKey || e.ctrlKey) return;
+  if (k === ' ' && studio.showing() && t.tagName !== 'BUTTON' && !(t.dataset?.id && studio.frame())) { e.preventDefault(); return studio.toggle(); }
   if (cal) {
     if (k === 'enter' && t.tagName !== 'BUTTON') { e.preventDefault(); if (!e.repeat) confirmCal(); }
     else if (e.repeat) return;
@@ -944,10 +971,7 @@ function onKey(e) {
   const tool = TOOLS.find(x => x[1] === k);
   if (tool) setTool(tool[0]);
   else if (/^[0-9]$/.test(k)) setColor(PALETTE[(+k + 9) % 10][0]);
-  else if (k === '[' || k === ']') {
-    const i = Math.max(0, GLYPHS.indexOf(ui.glyph));
-    setGlyph(GLYPHS[(i + (k === ']' ? 1 : GLYPHS.length - 1)) % GLYPHS.length]);
-  } else if (k === 'x') swap();
+  else if (k === 'x') swap();
   else if (k === 'i' && hover) pick(hover.id);
   else if (k === '?') openPanel(panel === 'help' ? null : 'help');
   else if (k === 'escape' && panel) openPanel(null);
@@ -956,6 +980,13 @@ addEventListener('keydown', onKey, true);
 addEventListener('keyup', onKey, true);
 addEventListener('blur', () => { if (check.down.size) { check.down.clear(); markCheck(); } });
 addEventListener('resize', () => { if (grid) fit(); });
+
+/* ---------- animations ---------- */
+
+const studio = createStudio({
+  h, $, G, store, slider, toggle, colorWell, pressed, setText, shown, say, render, fit, drawFilm, openPanel, applyPainting, renderTools,
+  grid: () => grid, panel: () => panel, power: snapshotPower, cell: () => [cw, lh], saveName, picture,
+});
 
 /* ---------- start ---------- */
 

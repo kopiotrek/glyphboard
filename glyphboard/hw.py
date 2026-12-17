@@ -10,6 +10,7 @@ The objects are not thread safe (one engine worker thread owns them).
 
 import errno
 import fcntl
+import operator
 import os
 import struct
 import time
@@ -129,6 +130,31 @@ def _row_data(matrix, row):
         data[ROW_GREEN + col] = green
         data[ROW_RED + col] = red
     return bytes(data)
+
+
+class RowPacker:
+    """Turns packed R G B bytes (one triple per key) into the six row reports.
+
+    `leds` maps (row, col) to the index of the triple; other LEDs are black. The byte order
+    is resolved here once, so packing a frame is only a table lookup.
+    """
+
+    def __init__(self, leds, count):
+        self._size = 3 * count
+        tables = [[self._size] * ROW_LEN for _ in range(NUM_ROWS)]  # default: the zero byte
+        for (row, col), index in leds.items():
+            _check_int(row, 0, NUM_ROWS - 1, "row")
+            _check_int(col, 0, NUM_COLS - 1, "col")
+            _check_int(index, 0, count - 1, "index")
+            for channel, start in enumerate((ROW_RED, ROW_GREEN, ROW_BLUE)):
+                tables[row][start + col] = 3 * index + channel
+        self._getters = [operator.itemgetter(*table) for table in tables]
+
+    def pack(self, frame):
+        if len(frame) != self._size:
+            raise ValueError(f"frame must be {self._size} bytes")
+        source = bytes(frame) + b"\0"
+        return tuple(bytes(getter(source)) for getter in self._getters)
 
 
 _KEYBOARD_OFF = _control(0x08, 0x01)
@@ -344,6 +370,7 @@ class Keyboard:
 
     def _forget_rows(self):
         self._rows = [None] * NUM_ROWS
+        self._user_brightness = None  # of user mode, when that is active
 
     def show(self, matrix, brightness):
         """Show {(row, col): (r, g, b)}; other LEDs are black. Brightness 0-50, 0 = off."""
@@ -351,10 +378,21 @@ class Keyboard:
         if _check_int(brightness, 0, KEYBOARD_BRIGHTNESS_MAX, "brightness") == 0:
             self.off()
             return
+        self._user_brightness = None  # always send the mode report
+        self.show_rows([_row_data(matrix, row) for row in range(NUM_ROWS)], brightness)
+
+    def show_rows(self, rows, brightness):
+        """Show row reports made by RowPacker. Sends only what differs from what this
+        object sent before, the mode report included, so it suits animation frames.
+        """
+        if brightness == 0:
+            self.off()
+            return
         try:
-            self._io.feature(_set_effect(USER_MODE, 0, brightness))
-            for row in range(NUM_ROWS):
-                data = _row_data(matrix, row)
+            if brightness != self._user_brightness:
+                self._io.feature(_set_effect(USER_MODE, 0, brightness))
+                self._user_brightness = brightness
+            for row, data in enumerate(rows):
                 if data == self._rows[row]:
                     continue
                 self._io.feature(_control(0x16, 0x00, row))
@@ -439,6 +477,8 @@ class _Fake:
     Set `.error` to a message to make every call except close() raise HwError.
     """
 
+    MAX_CALLS = 10000  # an animation played by `--fake` must not grow without end
+
     def __init__(self, path=None, *, sysfs_root=None, dev_root=None):
         self.calls = []
         self.closed = False
@@ -449,6 +489,8 @@ class _Fake:
             raise HwError(self.error)
         if self.closed:
             raise HwError("The device is closed.")
+        if len(self.calls) >= self.MAX_CALLS:
+            del self.calls[: self.MAX_CALLS // 2]
         self.calls.append(call)
 
     def off(self):
@@ -461,12 +503,17 @@ class _Fake:
 
 
 class FakeKeyboard(_Fake):
-    """Records ("show", matrix, brightness), ("effect", name, options), ("off",), ("close",)."""
+    """Records ("show", matrix, brightness), ("rows", rows, brightness),
+    ("effect", name, options), ("off",), ("close",)."""
 
     def show(self, matrix, brightness):
         matrix = _check_matrix(matrix)
         _check_int(brightness, 0, KEYBOARD_BRIGHTNESS_MAX, "brightness")
         self._record("show", matrix, brightness)
+
+    def show_rows(self, rows, brightness):
+        _check_int(brightness, 0, KEYBOARD_BRIGHTNESS_MAX, "brightness")
+        self._record("rows", tuple(rows), brightness)
 
     def effect(self, name, *, speed, brightness, color=None, direction=None):
         color = _check_effect(name, speed, brightness, color, direction)

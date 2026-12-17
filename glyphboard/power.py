@@ -51,7 +51,73 @@ CALL_TIMEOUT_MS = 5000
 VANISH_GRACE_MS = 5000
 
 
-class PowerMonitor:
+class BusMonitor:
+    """A thread with a GLib loop and a private connection to one message bus."""
+
+    thread_name = "bus"
+    unavailable = "D-Bus is unavailable"
+
+    def __init__(self, bus_address: str | None = None):
+        self._address = bus_address
+        self._ready = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._loop = None
+        self._bus = None
+
+    def start(self, timeout: float = 10.0) -> bool:
+        """Start, and return once the first readings have been reported."""
+        self._thread = threading.Thread(target=self._run, name=self.thread_name, daemon=True)
+        self._thread.start()
+        return self._ready.wait(timeout)
+
+    def stop(self) -> None:
+        if self._loop is not None:
+            self._loop.quit()
+        if self._thread is not None:
+            self._thread.join(5)
+
+    def _bus_type(self, Gio):
+        return Gio.BusType.SYSTEM
+
+    def _subscribe(self) -> None:
+        raise NotImplementedError
+
+    def _report(self) -> None:
+        raise NotImplementedError
+
+    def _cleanup(self) -> None:
+        pass
+
+    def _run(self) -> None:
+        try:
+            from gi.repository import Gio, GLib
+            self._Gio, self._GLib = Gio, GLib
+            context = GLib.MainContext.new()
+            context.push_thread_default()
+            address = self._address or Gio.dbus_address_get_for_bus_sync(
+                self._bus_type(Gio), None)
+            flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+                     | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
+            # A private connection: the shared one would kill the process if the bus went away.
+            self._bus = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
+            self._loop = GLib.MainLoop.new(context, False)
+            self._subscribe()
+        except Exception as exc:  # noqa: BLE001 - lighting must work without D-Bus
+            log.warning("%s: %s", self.unavailable, exc)
+            self._report()
+            self._ready.set()
+            return
+        self._report()
+        self._ready.set()
+        try:
+            self._loop.run()
+        finally:
+            self._cleanup()
+            self._bus.close_sync(None)
+            context.pop_thread_default()
+
+
+class PowerMonitor(BusMonitor):
     """Calls on_power(on_battery, profile) and on_suspend(suspending, done).
 
     When suspending is true, `done` must be called once the lights are off: it releases
@@ -59,23 +125,22 @@ class PowerMonitor:
     monitor thread and must not block.
     """
 
+    thread_name = "power"
+    unavailable = "power awareness is unavailable"
+
     def __init__(self, on_power: Callable[[bool, str], None],
                  on_suspend: Callable[[bool, Callable[[], None]], None],
                  bus_address: str | None = None,
                  vanish_grace_ms: int = VANISH_GRACE_MS):
+        super().__init__(bus_address)
         self._on_power = on_power
         self._on_suspend = on_suspend
-        self._address = bus_address
         self._grace = vanish_grace_ms
         self._on_battery: bool | None = None
         self._profiles: dict[str, str] = {}
         self._reported: tuple[bool, str] | None = None
         self._forget: dict[str, object] = {}   # bus name -> pending one-shot GLib source
         self._inhibitor: int | None = None
-        self._ready = threading.Event()
-        self._thread: threading.Thread | None = None
-        self._loop = None
-        self._bus = None
 
     @property
     def on_battery(self) -> bool:
@@ -88,47 +153,10 @@ class PowerMonitor:
                 return self._profiles[name]
         return "unknown"
 
-    def start(self, timeout: float = 10.0) -> bool:
-        """Start, and return once the first readings have been reported."""
-        self._thread = threading.Thread(target=self._run, name="power", daemon=True)
-        self._thread.start()
-        return self._ready.wait(timeout)
-
-    def stop(self) -> None:
-        if self._loop is not None:
-            self._loop.quit()
-        if self._thread is not None:
-            self._thread.join(5)
-
     # -- monitor thread -----------------------------------------------------------------
 
-    def _run(self) -> None:
-        try:
-            from gi.repository import Gio, GLib
-            self._Gio, self._GLib = Gio, GLib
-            context = GLib.MainContext.new()
-            context.push_thread_default()
-            address = self._address or Gio.dbus_address_get_for_bus_sync(
-                Gio.BusType.SYSTEM, None)
-            flags = (Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
-                     | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION)
-            # A private connection: the shared one would kill the process if the bus went away.
-            self._bus = Gio.DBusConnection.new_for_address_sync(address, flags, None, None)
-            self._loop = GLib.MainLoop.new(context, False)
-            self._subscribe()
-        except Exception as exc:  # noqa: BLE001 - lighting must work without D-Bus
-            log.warning("power awareness is unavailable: %s", exc)
-            self._report()
-            self._ready.set()
-            return
-        self._report()
-        self._ready.set()
-        try:
-            self._loop.run()
-        finally:
-            self._release(self._take_inhibitor())
-            self._bus.close_sync(None)
-            context.pop_thread_default()
+    def _cleanup(self) -> None:
+        self._release(self._take_inhibitor())
 
     def _subscribe(self) -> None:
         Gio = self._Gio

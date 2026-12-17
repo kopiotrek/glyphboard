@@ -15,6 +15,7 @@ from pathlib import Path
 from . import __version__
 from .engine import Engine
 from .power import PowerMonitor
+from .session import SessionMonitor
 from .server import DEFAULT_PORT, Server
 from .state import Schema, Store, load_layout
 
@@ -54,6 +55,9 @@ def main(argv: list[str] | None = None) -> int:
     monitor = PowerMonitor(engine.set_power, engine.set_suspended)
     if not monitor.start():
         log.warning("power services are slow to answer, starting without them")
+    # Not waited for: it only pauses animations.
+    session = SessionMonitor(engine.set_presence)
+    session.start(timeout=0)
     engine.start()
     threading.Thread(target=server.serve_forever, name="accept", daemon=True).start()
     log.info("ready on http://127.0.0.1:%d%s", server.server_port,
@@ -63,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     log.info("%s: stopping", signal.Signals(received).name)
     server.shutdown()
     monitor.stop()
+    session.stop()
     engine.stop()
     server.server_close()
     return 0
