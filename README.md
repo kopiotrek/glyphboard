@@ -7,19 +7,37 @@ It uses Python's standard library and the system package `python3-gi`, nothing e
 
 ## Install
 
+Run this in a terminal, as yourself and without `sudo`:
+
 ```sh
-./install.sh        # no sudo; run it from where the folder will stay
-./uninstall.sh      # keeps settings and saved art; --purge deletes them
+curl -fsSL https://raw.githubusercontent.com/kopiotrek/glyphboard/main/install.sh | bash
 ```
 
-This installs a systemd user service (starts with the desktop session) and a "glyphboard"
-launcher. If KeyRGB is running or starts at login, the installer asks before stopping it and
-disabling its autostart, because the two would overwrite each other. `--replace-keyrgb` skips
-the question. `uninstall.sh` restores the autostart entry.
+Or download the repository and run `./install.sh`; the folder can be deleted afterwards. Then open
+"glyphboard" in the app menu or <http://127.0.0.1:7373>. It starts by itself at every login.
 
-Access to the devices comes from a udev rule. KeyRGB installs one
-(`99-ite8291-wootbook.rules`); if you remove KeyRGB and that rule with it, run `install.sh`
-again and it prints the commands that create a replacement.
+The installer
+
+- checks that the laptop has the supported controllers (`lsusb` shows `048d:600b` or `048d:7001`);
+- asks before using `sudo`, which it needs only if `python3-gi` is missing or if no udev rule
+  gives you access to the controllers;
+- asks before replacing KeyRGB, because the two would overwrite each other. KeyRGB stays installed;
+- copies the program to `~/.local/share/glyphboard` and sets up a systemd user service.
+
+Run it again to update; your settings are kept. `| bash -s -- --yes` answers every question with yes.
+Tested on Ubuntu 24.04 with GNOME. Other distributions with systemd should work but are untested.
+
+The drawn layout is the Swedish one of the XMG NEO 16 A25. On another layout or a similar laptop with
+the same controllers, keys may light in the wrong place: use calibration in the page.
+
+### Uninstall
+
+```sh
+~/.local/share/glyphboard/uninstall.sh    # --purge also deletes settings, art and animations
+```
+
+This also turns KeyRGB's autostart on again if the installer had turned it off. If you use
+KeyRGB's udev rule and remove KeyRGB later, run the installer again to create glyphboard's own.
 
 ## Use
 

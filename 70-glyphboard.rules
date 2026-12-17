@@ -1,0 +1,6 @@
+# Access to the keyboard and lightbar controllers for the user at the screen. Installed by glyphboard.
+# The number must stay below 73, where the system handles the "uaccess" tag.
+KERNEL=="hidraw*", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", TAG+="uaccess"
+# Needed to give the keyboard back to the kernel after KeyRGB used it.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="048d", ATTR{idProduct}=="600b", TAG+="uaccess"
