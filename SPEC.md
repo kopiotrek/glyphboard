@@ -24,10 +24,13 @@ HTML/CSS/JS, no build step, no CDN, no external fonts or network requests.
 - glyphboard/layout_se.json and SPEC.md are read-only for everyone.
 
 ## layout_se.json
-`cols`=95 character columns, `rows`=7 key rows. Each key: `id`, `code` (KeyboardEvent.code), `label`,
+`cols`=90 character columns, `rows`=7 key rows. Each key: `id`, `code` (KeyboardEvent.code), `label`,
 `alt` (shifted legends), `rects` [{x,row,w,h}] in char columns / key rows (Enter has two rects; numpad + and
 Enter have h=2), `leds` ["row,col"] controller positions, first one is the primary.
 User calibration can override leds per key id (`led_overrides`).
+Real geometry, measured from a photo of this keyboard, unit = distance between two letter keys, origin top left:
+`size` [w,h] of the board; per key `caps` [[x0,y0,x1,y1]] (key with its share of the gaps), `light` (the part
+that visibly glows, at most 1 unit wide, around the sign) and `text` (its cell in the 19x7 text columns).
 
 ## hw.py (A)
 ```python

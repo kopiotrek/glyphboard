@@ -83,9 +83,9 @@ export function keyRuns(grid, key, glyph) {
   const alt = Array.from(key.alt || '');
   const letter = /^\p{L}$/u.test(key.label);
   if (alt.length && !letter) {
-    // As printed on the caps: shifted sign above, plain sign below, AltGr sign low right.
-    put(top, 0, alt[0], 2);
-    put(low, 0, key.label, 1);
+    // As printed on the caps: plain sign above, shifted sign below, AltGr sign low right.
+    put(top, 0, key.label, 1);
+    put(low, 0, alt[0], 2);
     if (alt[1]) put(low, low.chars.length - 1, alt[1], 2);
   } else {
     put(top, 0, key.label, 1);
@@ -164,7 +164,7 @@ export function gradient(grid, from, to, a, b) {
 const POOL = '#@*+=%ox&$abcdefghijklmnpqrstuvwyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!?<>/|^;:~' +
   'àáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞ';
 
-/** Painting as a 95x7 text with a legend: one character per colour. */
+/** Painting as a cols x rows text with a legend: one character per colour. */
 export function toText(grid, painting) {
   const symbols = new Map(), spare = Array.from(POOL);
   const rows = Array.from({ length: grid.rows }, () => new Array(grid.cols).fill(' '));
@@ -185,9 +185,9 @@ function eachCell(key, fn) { // the first column of a key is its border: left bl
 }
 
 /** Split text into art lines and a legend {symbol: colour}. */
-export function splitText(text) {
+export function splitText(text, cols = 90) {
   const lines = text.replace(/\r\n?/g, '\n').split('\n').map(expandTabs);
-  const exact = new RegExp(`^${HEADER}\\b`).test(lines[0] || '');
+  const head = new RegExp(`^${HEADER}\\b\\s*(\\d*)`).exec(lines[0] || ''); // files for another grid width are scaled
   let cut = -1;
   lines.forEach((l, i) => { if (/^\s*-*\s*legend\s*:?\s*-*\s*$/i.test(l)) cut = i; });
   const legend = {};
@@ -196,7 +196,7 @@ export function splitText(text) {
       const m = /^\s*(\S)\s*=\s*(#[0-9a-f]{6})(?:\s+(?:as\s+)?\S)?\s*$/iu.exec(l);
       if (m) legend[m[1]] = m[2].toLowerCase(); // older files add "as <glyph>": ignored
     }
-  return { exact, legend, art: lines.slice(exact ? 1 : 0, cut >= 0 ? cut : undefined) };
+  return { exact: !!head && (!head[1] || +head[1] === cols), legend, art: lines.slice(head ? 1 : 0, cut >= 0 ? cut : undefined) };
 }
 
 function expandTabs(l) {
@@ -213,7 +213,7 @@ function winner(counts) {
 }
 
 /**
- * Text -> symbol per key, for text in our own 95x7 form. `baseArt` is the text that was generated;
+ * Text -> symbol per key, for text in our own form. `baseArt` is the text that was generated;
  * within a key, characters the user changed win over the ones left alone.
  */
 export function readExact(grid, art, baseArt = null) {

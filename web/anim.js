@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Pure logic: picture, text or painted frames + motion -> finished keyboard frames. No DOM.
 //
-// Board units: a normal key is 1 x 1, so the board is cols/5 = 19 wide and 7 high.
+// Geometry: one unit is the distance between two letter keys. Pictures are sampled where the light of
+// each key really is (`light` in the layout, measured from a photo): low F row, narrow numpad, and wide
+// keys glow only at their sign. Text uses whole key columns (`text` in the layout), see textPixels.
 // A pic is {w, h, sat, linear}: a summed-area table of premultiplied RGBA, so the average over any
 // rectangle is exact for any subpixel position. That is what makes slow slides smooth.
 
@@ -15,7 +17,8 @@ export const MOTIONS = {
 export const LOOPS = [0.5, 1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 30, 45, 60, 90, 120];
 export const GENERATORS = ['rainbow', 'flames', 'stars', 'flag', 'aurora', 'scanner', 'heart', 'pulse'];
 
-export const boardSize = grid => ({ w: grid.cols / 5, h: grid.rows });
+export const TEXT_BOARD = { w: 19, h: 7 };
+export const boardSize = grid => ({ w: grid.layout.size[0], h: grid.layout.size[1] });
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const mod = (a, n) => ((a % n) + n) % n;
 
@@ -115,9 +118,12 @@ export function adjust([r, g, b], a, hueTurn = 0) {
  * exact: for painted frames, their key bytes: shown without any adjustment.
  */
 export function makeScene(grid, recipe, pics, steps = [{ hold: 1, fade: 0 }], exact = null) {
-  const rects = grid.keys.map(k => k.rects.map(r => [r.x / 5, r.row, (r.x + r.w) / 5, r.row + r.h]));
+  const text = recipe.kind === 'text', drawn = recipe.kind === 'frames'; // painted on the drawn keys
+  const rects = grid.keys.map(k => (drawn ? k.rects.map(r => [r.x / 5, r.row, (r.x + r.w) / 5, r.row + r.h]) : [text ? k.text : k.light]));
+  const board = text ? TEXT_BOARD : drawn ? { w: grid.cols / 5, h: grid.rows } : boardSize(grid);
+  const back = text ? toRgb(recipe.text.back || '#000000').map(v => v / 255) : null;
   const total = steps.length > 1 ? steps.reduce((s, f) => s + f.hold + f.fade, 0) : 0;
-  return { board: boardSize(grid), rects, pics, steps, total, exact, view: recipe.view, adj: recipe.adj, motion: recipe.motion };
+  return { board, text, back, rects, pics, steps, total, exact, view: recipe.view, adj: recipe.adj, motion: recipe.motion };
 }
 
 /** Which source frames are visible at time t: [first, second, share of second]. */
@@ -164,7 +170,8 @@ function light(scene, n, p) {
     return out;
   }
   const pic = scene.pics[n], swing = (1 - Math.cos(2 * Math.PI * p)) / 2;
-  const place = placePic(board, pic, view, type === 'rotate' ? Math.hypot(board.w, board.h) : 0);
+  const place = scene.text ? { w: pic.w, h: pic.h, x: Math.max(0, Math.round((board.w - pic.w) / 2)), y: 0 }
+    : placePic(board, pic, view, type === 'rotate' ? Math.hypot(board.w, board.h) : 0);
   if (type === 'left' || type === 'right') {
     place.px = place.w + motion.gap;
     place.x += (type === 'left' ? -p : p) * place.px;
@@ -181,6 +188,9 @@ function light(scene, n, p) {
     place.x = board.w / 2 + (place.x - board.w / 2) * k; place.y = board.h / 2 + (place.y - board.h / 2) * k;
     place.w *= k; place.h *= k;
   }
+  // Letters move by whole keys: between two keys every stroke would be smeared over both.
+  const snap = scene.text && !['zoom', 'rotate', 'wave'].includes(type);
+  if (snap) { place.x = Math.round(place.x); place.y = Math.round(place.y); }
   const sum = new Float64Array(4), cos = Math.cos(2 * Math.PI * p), sin = Math.sin(2 * Math.PI * p);
   rects.forEach((list, i) => {
     let area = 0;
@@ -201,8 +211,10 @@ function light(scene, n, p) {
         gather(pic, place, x0, y0 + d, x1, y1 + d, sum);
       } else gather(pic, place, x0, y0, x1, y1, sum);
     }
-    const a = sum[3] / area, sharp = pic.linear ? 1 : a * (3 - 2 * a); // letters: less smear between two keys
-    for (let j = 0; j < 3; j++) out[i * 3 + j] = Math.max(0, sum[j] / area) * sharp;
+    if (scene.text) { // a key belongs to a stroke or it does not
+      const cover = sum[3] / area, ink = snap ? +(cover >= 0.5) : clamp((cover - 0.4) / 0.2, 0, 1);
+      for (let j = 0; j < 3; j++) out[i * 3 + j] = (ink ? Math.max(0, sum[j] / sum[3]) * ink : 0) + scene.back[j] * (1 - ink);
+    } else for (let j = 0; j < 3; j++) out[i * 3 + j] = Math.max(0, sum[j] / area);
   });
   return out;
 }
@@ -366,12 +378,17 @@ export function glyphRows(ch) {
   return FONT[up] || FONT[up.normalize('NFD')[0]] || FONT['?'];
 }
 
-/** text: {s, color, color2, paint: one|two|rainbow, back: hex|null} -> {w, h, rgba}; one pixel is one key. */
-export function textPixels(board, t) {
+const SPACING = 2; // dark keys between two letters; with one they run together on real keys
+
+/**
+ * text: {s, color, color2, paint: one|two|rainbow, back: hex|null} -> {w, h, rgba} without the background.
+ * One pixel is one key. The key rows are shifted by about a quarter key each, so upright strokes would
+ * zigzag; the layout gives every key a column such that strokes follow the keys with a slight lean.
+ */
+export function textPixels(t) {
   const glyphs = Array.from(t.s || ' ').map(glyphRows);
-  const w = Math.max(1, glyphs.reduce((s, g) => s + g[0].length + 1, -1)), h = board.h;
+  const w = Math.max(1, glyphs.reduce((s, g) => s + g[0].length + SPACING, -SPACING)), h = TEXT_BOARD.h;
   const rgba = new Uint8ClampedArray(w * h * 4), a = toRgb(t.color), b = toRgb(t.color2);
-  if (t.back) for (let i = 0; i < w * h; i++) rgba.set([...toRgb(t.back), 255], i * 4);
   let x = 0;
   for (const g of glyphs) {
     for (let r = 0; r < 5; r++) for (let c = 0; c < g[0].length; c++) {
@@ -380,9 +397,16 @@ export function textPixels(board, t) {
       const rgb = t.paint === 'rainbow' ? hsv(f * Math.max(1, Math.round(w / 24)), 1) : t.paint === 'two' ? a.map((v, i) => v + (b[i] - v) * f) : a;
       rgba.set([...rgb, 255], (r * w + x + c) * 4);
     }
-    x += g[0].length + 1;
+    x += g[0].length + SPACING;
   }
   return { w, h, rgba };
+}
+
+/** Seconds per loop: longer if the text would otherwise pass faster than one can read it. */
+export function readableLoop(recipe) {
+  const { motion } = recipe, keys = textPixels(recipe.text).w + motion.gap;
+  if (!['left', 'right'].includes(motion.type) || keys / motion.loop <= 4) return motion.loop;
+  return LOOPS.find(s => s >= keys / 3.5) || LOOPS[LOOPS.length - 1];
 }
 
 /* ---------- built-in pictures ---------- */
@@ -491,7 +515,7 @@ export function readyMade() {
   });
   const hello = newRecipe('text');
   Object.assign(hello.text, { s: 'HEJ ♥ CZEŚĆ ♥ HELLO', paint: 'rainbow' });
-  hello.motion.loop = 15;
+  hello.motion.loop = readableLoop(hello);
   return {
     rainbow: gen('rainbow', 'left', 6), flames: gen('flames', 'up', 2), aurora: gen('aurora', 'right', 15),
     'flag in the wind': gen('flag', 'wave', 3), heartbeat: gen('heart', 'zoom', 1.5, 'stretch', 0.75),

@@ -165,7 +165,7 @@ export function createStudio(app) {
       return A.makeScene(grid, recipe, list.map(e => e.pic), R.frames, list.map(e => e.bytes));
     }
     if (recipe.kind === 'text') {
-      const t = A.textPixels(A.boardSize(grid), recipe.text);
+      const t = A.textPixels(recipe.text);
       return A.makeScene(grid, recipe, [A.makePic(t.w, t.h, t.rgba, false)]);
     }
     return R.pics.length ? A.makeScene(grid, recipe, R.pics, R.steps) : null;
@@ -463,7 +463,7 @@ export function createStudio(app) {
         add(control('saturation', 0, 250, 12, () => a.saturation, n => { a.saturation = n; }, pct)), add(control('hue', -180, 180, 12, () => a.hue, n => { a.hue = n; })),
         add(control('off below', 0, 60, 12, () => a.black, n => { a.black = n; }, pct)))];
     } else if (r.kind === 'text') {
-      const t = r.text, box = h('input', { class: 'field', maxLength: 200, value: t.s, ariaLabel: 'Text', oninput: () => { t.s = box.value; changed(); } });
+      const t = r.text, box = h('input', { class: 'field', maxLength: 200, value: t.s, ariaLabel: 'Text', oninput: () => { t.s = box.value; m.loop = A.readableLoop(r); changed(); } });
       ui.second = well('Second text colour', () => t.color2, c => { t.color2 = c; });
       ui.backwell = well('Background colour', () => t.back || '#000000', c => { t.back = c; });
       first = [part('text', box,
@@ -533,7 +533,7 @@ export function createStudio(app) {
       x.restore();
     }
     x.strokeStyle = '#ffffff55';
-    for (const k of app.grid().keys) for (const q of k.rects) x.strokeRect(ox + q.x * MAP / 5 + 0.5, oy + q.row * MAP + 0.5, q.w * MAP / 5, q.h * MAP);
+    for (const k of app.grid().keys) for (const [x0, y0, x1, y1] of k.caps) x.strokeRect(ox + x0 * MAP + 0.5, oy + y0 * MAP + 0.5, (x1 - x0) * MAP, (y1 - y0) * MAP);
   }
   function drawStrip() {
     const had = ui.stripSig || [], now = R.frames.map(f => f.colors);
@@ -631,7 +631,7 @@ export function createStudio(app) {
   }
   function readyFilm(name) {
     const recipe = A.readyMade()[name], grid = app.grid();
-    const src = recipe.kind === 'text' ? A.textPixels(A.boardSize(grid), recipe.text) : A.generate(recipe.pic.gen);
+    const src = recipe.kind === 'text' ? A.textPixels(recipe.text) : A.generate(recipe.pic.gen);
     return { recipe, scene: A.makeScene(grid, recipe, [A.makePic(src.w, src.h, src.rgba, recipe.kind !== 'text')]) };
   }
   const readyThumbs = new Map();

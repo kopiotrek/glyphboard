@@ -11,7 +11,7 @@ const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Er
 const ok = (v, m = 'not true') => { if (!v) throw new Error(m); };
 const test = (name, fn) => { try { fn(); results.push(`ok    ${name}`); } catch (e) { results.push(`FAIL  ${name}: ${e.message}`); } };
 
-test('canvas size', () => { eq([g.lattice.length, g.lattice.every(l => l.length === 96)], [22, true]); });
+test('canvas size', () => { eq([g.lattice.length, g.lattice.every(l => l.length === 91)], [22, true]); });
 test('every key has its own cells', () => {
   const seen = new Set();
   for (const k of g.keys) {
@@ -32,7 +32,7 @@ test('borders join: every arm meets an arm', () => {
 });
 test('Enter is one shape without an inner line', () => {
   const runs = g.cells.get('enter');
-  eq(runs.map(r => [r.line, r.col, r.len]), [[7, 68, 7], [8, 68, 7], [9, 70, 5], [10, 70, 5], [11, 70, 5]]);
+  eq(runs.map(r => [r.line, r.col, r.len]), [[7, 68, 6], [8, 68, 6], [9, 69, 5], [10, 69, 5], [11, 69, 5]]);
 });
 test('tall numpad keys', () => { eq(g.cells.get('numadd').length, 5); eq(g.cells.get('numenter').length, 5); });
 test('nothing drawn where no key is', () => {
@@ -99,8 +99,8 @@ test('scaling: shape is kept and centred', () => {
   ok(!s.esc && !s.pgdn && s.j && s.k);
 });
 test('scaling: cover threshold', () => {
-  const art = Array.from({ length: 21 }, (_, y) => Array.from({ length: 95 }, (_, x) => ((x + y) % 4 ? ' ' : '*')).join(''));
-  art[0] = '*' + ' '.repeat(93) + '*'; art[20] = art[0];
+  const art = Array.from({ length: 21 }, (_, y) => Array.from({ length: 90 }, (_, x) => ((x + y) % 4 ? ' ' : '*')).join(''));
+  art[0] = '*' + ' '.repeat(88) + '*'; art[20] = art[0];
   ok(Object.keys(G.scaleArt(g, art, { cover: 0.1 }).symbols).length > 90);
   eq(Object.keys(G.scaleArt(g, art, { cover: 0.6 }).symbols).length, 0);
 });
@@ -114,7 +114,7 @@ test('legend colours, tabs, CRLF', () => {
   eq(G.paintSymbols({ q: 'A', w: 'B', e: 'Z' }, t.legend, brush).colors, { q: '#ff0000', w: '#00ff00', e: '#112233' });
 });
 test('gradient ends', () => {
-  const c = G.gradient(g, { x: 2, y: 3 }, { x: 93, y: 3 }, '#ff0000', '#0000ff');
+  const c = G.gradient(g, { x: 2, y: 3 }, { x: 88, y: 3 }, '#ff0000', '#0000ff');
   eq([c.pgdn, c.esc[1]], ['#0000ff', 'f']);
   eq(G.gradient(g, { x: 5, y: 3 }, { x: 5, y: 3 }, '#ff0000', '#0000ff').q, '#ff0000');
 });
@@ -201,7 +201,7 @@ test('aspect ratio: a square picture covers a square of keys', () => {
   eq(A.placePic(b, p, { fit: 'contain', zoom: 1, pan: [0, 0] }), { w: 7, h: 7, x: 6, y: 0 });
   eq(A.placePic(b, p, { fit: 'cover', zoom: 1, pan: [0, 0] }), { w: 19, h: 19, x: 0, y: -6 });
   const f = A.renderPhase(scene(p, { type: 'still' }, { fit: 'contain' }), 0);
-  eq(['f5', 'f6', 'f8', 'f12', 'prtsc'].map(id => at(f, id)[0] > 0), [false, true, true, true, false]);
+  eq(['f5', 'f7', 'f9', 'f12', 'ins'].map(id => at(f, id)[0] > 0), [false, true, true, true, false]);
 });
 test('wide pictures slide over their whole width', () => {
   const s = scene(A.makePic(400, 40, bitmap(400, 40, x => (x < 100 ? RED : BLUE))), { type: 'left', loop: 10 });
@@ -274,8 +274,44 @@ test('font: five rows, equal widths, letters of both languages', () => {
   eq(A.glyphRows('è'), A.glyphRows('E'));
 });
 test('text lies on the upper rows', () => {
-  const t = A.textPixels({ w: 19, h: 7 }, { s: 'I', color: '#ffffff', color2: '#000000', paint: 'one', back: null });
+  const t = A.textPixels({ s: 'I', color: '#ffffff', color2: '#000000', paint: 'one', back: null });
   eq([t.w, t.h, [0, 1, 2, 3, 4, 5, 6].map(y => t.rgba[y * 4 + 3])], [1, 7, [255, 255, 255, 255, 255, 0, 0]]);
+});
+const says = (s, motion, text) => {
+  const r = A.newRecipe('text');
+  Object.assign(r.text, { s, color: '#ffffff' }, text); Object.assign(r.motion, motion);
+  const t = A.textPixels(r.text);
+  return A.makeScene(g, r, [A.makePic(t.w, t.h, t.rgba, false)]);
+};
+const lit = b => g.keys.filter((k, i) => b[i * 3] > 127).map(k => k.id);
+test('text: strokes are whole keys, never stretched, on real key columns', () => {
+  const f = A.renderPhase(says('L', { type: 'still' }), 0); // 3 wide, centred: columns 8 to 10
+  eq(lit(f).sort(), ['f9', '8', 'i', 'k', 'm', 'comma', 'dot'].sort());
+});
+test('text: crisp in every frame, moves by whole keys, same letter shape', () => {
+  const s = says('I', { type: 'left', loop: 8, gap: 18 }), rows = ['1 2 3 4 5 6 7 8 9 0 plus acute', 'q w e r t y u i o p aring diaeresis', 'a s d f g h j k l odia adia apostrophe', 'less z x c v b n m comma dot minus'].map(x => x.split(' '));
+  let seen = 0;
+  for (const f of A.compile(s, 25).frames) {
+    const on = rows.map(r => r.flatMap((id, i) => (at(f, id)[0] ? [i] : [])));
+    ok(g.keys.map(k => k.id).every(id => [0, 255].includes(at(f, id)[0])), 'half lit');
+    if (on.every(r => r.length === 1)) { seen++; eq(new Set(on.map(r => r[0])).size, 1); }
+  }
+  ok(seen > 80, seen);
+});
+test('text: background and reading speed', () => {
+  const f = A.renderPhase(says('I', { type: 'still' }, { back: '#102030' }), 0);
+  eq([at(f, 'q'), at(f, 'space')], [[16, 32, 48], [16, 32, 48]]);
+  const r = A.newRecipe('text');
+  eq(A.readableLoop(r), 8);
+  r.text.s = 'A LONG SENTENCE TO READ';
+  ok(A.readableLoop(r) >= 20, A.readableLoop(r));
+});
+test('real geometry: F row, numpad and signs of wide keys', () => {
+  const box = id => g.byId.get(id).light, mid = id => (box(id)[0] + box(id)[2]) / 2;
+  ok(box('f5')[3] - box('f5')[1] < 0.6 && box('num5')[2] - box('num5')[0] < 0.85);
+  ok(mid('backspace') > 14 && mid('rshift') > 14 && mid('caps') < 1);
+  ok(Math.abs(mid('a') - mid('q') - 0.26) < 0.01 && Math.abs(mid('up') - mid('down')) < 0.02);
+  for (const k of g.keys) ok(box(k.id)[0] >= 0 && box(k.id)[2] <= 17.951 && box(k.id)[3] <= 6.541, k.id);
 });
 test('built-in pictures and ready-made animations', () => {
   for (const n of A.GENERATORS) { const p = A.generate(n); ok(p.rgba.some((v, i) => i % 4 < 3 && v > 100), n); }
