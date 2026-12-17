@@ -1,0 +1,41 @@
+# Template: install.sh replaces @PROJECT_DIR@ and writes the result to
+# ~/.config/systemd/user/glyphboard.service
+[Unit]
+Description=glyphboard - keyboard lighting in the browser
+Documentation=file://@PROJECT_DIR@/README.md
+# The udev "uaccess" tag grants /dev/hidraw* only to the user of the active local session.
+# default.target can be reached before that (or by an SSH login, with lingering even at
+# boot), when opening the devices would fail. graphical-session.target is reached once the
+# desktop session is active; PartOf stops the daemon at logout so the next user is not blocked.
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=exec
+WorkingDirectory=@PROJECT_DIR@
+ExecStart=/usr/bin/python3 -m glyphboard
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+# No desktop settings or virtual file systems needed: saves loading those GLib modules.
+Environment=PYTHONUNBUFFERED=1 GSETTINGS_BACKEND=memory GIO_USE_VFS=local
+
+# Only options that need no mount or user namespace: Ubuntu's AppArmor policy restricts
+# unprivileged user namespaces, so ProtectSystem=, PrivateTmp= etc. are unreliable in a user
+# unit. /dev/hidraw* and the D-Bus socket stay reachable.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+TasksMax=100
+
+[Install]
+WantedBy=graphical-session.target

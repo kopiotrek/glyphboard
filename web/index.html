@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>glyphboard</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header id="top" class="line">
+  <h1>glyphboard</h1>
+  <div id="modes" class="group" role="group" aria-label="Mode"></div>
+  <div id="brightness"></div>
+  <div id="power" class="push"></div>
+</header>
+<div id="net" class="alert" role="alert" hidden></div>
+<div id="hw" class="alert" role="status" hidden></div>
+<div id="paintbar">
+  <div class="line"><div id="tools" class="group" role="group" aria-label="Tools"></div><div id="history" class="group push"></div></div>
+  <div class="line"><div id="colors" class="group" role="group" aria-label="Colours"></div><div id="glyphs" class="group push" role="group" aria-label="Glyphs"></div></div>
+</div>
+<div id="fxbar" hidden>
+  <div class="line"><div id="effects" class="group" role="group" aria-label="Firmware effects"></div></div>
+  <div class="line" id="fxopts"></div>
+</div>
+<main id="stage">
+  <div id="board" role="group" aria-label="Keyboard. Arrow keys move, Enter paints, Delete clears.">
+    <pre id="lattice" aria-hidden="true"></pre>
+    <div id="keys"></div>
+    <div id="note"></div>
+  </div>
+  <button id="lightbar" type="button"></button>
+  <div id="lightbarctl" class="line"></div>
+</main>
+<nav id="tabs" class="line" aria-label="Panels"></nav>
+<section id="panel" hidden></section>
+<noscript>glyphboard needs JavaScript.</noscript>
+</body>
+</html>
